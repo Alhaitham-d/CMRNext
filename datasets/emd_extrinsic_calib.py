@@ -71,6 +71,8 @@ class EMDContract:
     success_rotation_deg: float
     residual_magnitude_bins: tuple[float, ...]
     source_mode: str
+    pad_height: int | None = None
+    pad_width: int | None = None
 
 
 @dataclass(frozen=True)
@@ -522,6 +524,15 @@ def load_emd_training_config(
         raise ValueError(
             "preprocessing.resize_hw 必须包含正数 [高度, 宽度]")
     resize_height, resize_width = resize_hw
+    pad_hw = preprocessing.get("pad_hw")
+    if pad_hw is not None:
+        if (not isinstance(pad_hw, list) or len(pad_hw) != 2
+                or any(isinstance(value, bool) or not isinstance(value, int)
+                       or value <= 0 for value in pad_hw)):
+            raise ValueError("preprocessing.pad_hw 必须包含正整数 [高度, 宽度]")
+        if pad_hw[0] < resize_height or pad_hw[1] < resize_width:
+            raise ValueError("preprocessing.pad_hw 不能小于 preprocessing.resize_hw")
+    frame_height, frame_width = pad_hw or resize_hw
 
     # An evaluation crop must define its origin and HxW.
     evaluation_crop_raw = preprocessing.get("evaluation_crop")
@@ -543,10 +554,10 @@ def load_emd_training_config(
         if evaluation_crop["height"] <= 0 or evaluation_crop["width"] <= 0:
             raise ValueError(
                 "preprocessing.evaluation_crop 的高度和宽度必须为正数")
-        if (evaluation_crop["top"] + evaluation_crop["height"] > resize_height
-                or evaluation_crop["left"] + evaluation_crop["width"] > resize_width):
+        if (evaluation_crop["top"] + evaluation_crop["height"] > frame_height
+                or evaluation_crop["left"] + evaluation_crop["width"] > frame_width):
             raise ValueError(
-                "preprocessing.evaluation_crop 超出 preprocessing.resize_hw")
+                "preprocessing.evaluation_crop 超出预处理后的图像尺寸")
     contract = EMDContract(
         training_semantics=str(dataset["training_semantics"]),
         target_network=str(dataset["target_network"]),
@@ -559,6 +570,8 @@ def load_emd_training_config(
         camera_cy=float(camera["cy"]),
         resize_width=int(resize_width),
         resize_height=int(resize_height),
+        pad_height=None if pad_hw is None else pad_hw[0],
+        pad_width=None if pad_hw is None else pad_hw[1],
         evaluation_crop_top=(
             None if evaluation_crop is None else int(evaluation_crop["top"])),
         evaluation_crop_left=(
@@ -1018,6 +1031,12 @@ class DatasetEMDExtrinsicCalib(Dataset):
                     resample=resampling.BILINEAR)
             if self.color_transform is not None:
                 image = self.color_transform(image)
+            # Anchor the image at (0, 0), preserving intrinsics and pixel coordinates.
+            if self.contract.pad_height is not None:
+                canvas = Image.new(
+                    "RGB", (self.contract.pad_width, self.contract.pad_height))
+                canvas.paste(image, (0, 0))
+                image = canvas
             rgb = torch.from_numpy(np.asarray(image).copy()).float()
 
         # Scale pinhole intrinsics per axis; skew follows the horizontal scale.

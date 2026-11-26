@@ -1244,6 +1244,37 @@ def test_emd_online_resize_scales_rgb_and_intrinsics(tmp_path):
     assert config.contract.evaluation_crop_width == 512
 
 
+@pytest.mark.parametrize("resize_hw", [[370, 1226], [185, 613]])
+def test_emd_padding_preserves_pixels_and_scaled_intrinsics(tmp_path, resize_hw):
+    root, config_path, _, _, _ = _write_fixture(tmp_path)
+    raw = yaml.safe_load(config_path.read_text())
+    raw["preprocessing"] = {"resize_hw": resize_hw, "pad_hw": [380, 1280]}
+    config_path.write_text(yaml.safe_dump(raw))
+    config = load_emd_training_config(config_path)
+    sample = DatasetEMDExtrinsicCalib(
+        [root / "large/train/scene_a"], level="large",
+        contract=config.contract)[0]
+    height, width = resize_hw
+    assert sample["rgb"].shape == (380, 1280, 3)
+    assert sample["rgb"][0, 0].tolist() == [0, 2, 3]
+    assert torch.all(sample["rgb"][:height, :width, 1] == 2)
+    assert torch.count_nonzero(sample["rgb"][height:]) == 0
+    assert torch.count_nonzero(sample["rgb"][:, width:]) == 0
+    sx, sy = width / 1226, height / 370
+    assert sample["calib"].tolist() == pytest.approx([
+        707.0912 * sx, 707.0912 * sy, 601.8873 * sx, 183.1104 * sy, 0])
+
+
+@pytest.mark.parametrize("pad_hw", [[369, 1280], [380, 1225], [0, 1280], [380], [True, 1280]])
+def test_emd_rejects_invalid_padding(tmp_path, pad_hw):
+    _, config_path, _, _, _ = _write_fixture(tmp_path)
+    raw = yaml.safe_load(config_path.read_text())
+    raw["preprocessing"] = {"pad_hw": pad_hw}
+    config_path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="pad_hw"):
+        load_emd_training_config(config_path)
+
+
 def test_v2_config_resolves_scene_paths_and_mid360_audit(tmp_path):
     """Verify that v2 config resolves scene paths and mid360 audit.
 

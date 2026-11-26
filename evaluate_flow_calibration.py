@@ -674,6 +674,13 @@ def quaternion_distance(q, r):
     return dist
 
 
+def _projection_shape(_config, real_shape):
+    """Exclude the synthetic border from camera projections and flow targets."""
+    if _config.get('emd_pad_shape') is not None:
+        return [*_config['emd_resize_shape'], 3]
+    return real_shape
+
+
 def prepare_input(cam_params, pc_rotated, real_shape, reflectance, _config, change_frame=False):
     """Project transformed points into the camera and prepare depth and flow inputs for CMRNext.
 
@@ -686,7 +693,8 @@ def prepare_input(cam_params, pc_rotated, real_shape, reflectance, _config, chan
         change_frame: Whether to apply the coordinate-frame conversion.
     """
     cam_model = CameraModel().set_intrinsics(cam_params)
-    uv, depth, _, refl = cam_model.project_pytorch(pc_rotated, real_shape, reflectance, change_frame)
+    uv, depth, _, refl = cam_model.project_pytorch(
+        pc_rotated, _projection_shape(_config, real_shape), reflectance, change_frame)
     uv = uv.t().int().contiguous()
     depth_img = torch.zeros(real_shape[:2], device='cuda', dtype=torch.float)
     depth_img += 1000.
@@ -2042,6 +2050,7 @@ def evaluate_calibration(_config, seed):
             saved_resize_shape = checkpoint_config.get("emd_resize_shape")
             saved_evaluation_crop = checkpoint_config.get(
                 "emd_evaluation_crop")
+            saved_pad_shape = checkpoint_config.get("emd_pad_shape")
             if saved_resize_shape is None:
                 saved_resize_shape = [
                     emd_contract.camera_height, emd_contract.camera_width]
@@ -2074,10 +2083,13 @@ def evaluate_calibration(_config, seed):
                 emd_contract,
                 resize_height=resize_height,
                 resize_width=resize_width,
+                pad_height=None if saved_pad_shape is None else int(saved_pad_shape[0]),
+                pad_width=None if saved_pad_shape is None else int(saved_pad_shape[1]),
                 **crop_fields)
             _config["emd_resize_shape"] = [
                 resize_height, resize_width]
             _config["emd_evaluation_crop"] = saved_evaluation_crop
+            _config["emd_pad_shape"] = saved_pad_shape
             fixed_t0_online_config = (
                 load_fixed_t0_online_perturbation_config(
                     _config['emd_config']))
@@ -2526,7 +2538,7 @@ def evaluate_calibration(_config, seed):
             cam_model = CameraModel().set_intrinsics(cam_params)
 
             flow, points_3D, new_indexes = get_flow_zforward(uv.float(), depth[indexes], RT1_inv, cam_model,
-                                                             [real_shape[0], real_shape[1], 3],
+                                                             _projection_shape(_config, real_shape),
                                                              scale_flow=False, reverse=False,
                                                              get_valid_indexes=True)
 
@@ -2775,7 +2787,7 @@ def evaluate_calibration(_config, seed):
                                                                        reflectance, _config)
 
             flow, points_3D, new_indexes = get_flow_zforward(uv.float(), depth[indexes], extrinsic_error[-1].inverse(),
-                                                             cam_model, [real_shape[0], real_shape[1], 3],
+                                                             cam_model, _projection_shape(_config, real_shape),
                                                              scale_flow=False, reverse=False,
                                                              get_valid_indexes=True)
 

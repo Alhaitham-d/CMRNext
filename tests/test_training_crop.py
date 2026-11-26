@@ -6,9 +6,62 @@ import sys
 from pathlib import Path
 
 from train_calibration import (
+    _configure_emd_spatial_geometry,
     _mask_flow_endpoints_inside,
     _random_crop_offset,
 )
+
+
+def test_hdl64e_yaml_uses_full_padded_view_by_default():
+    from datasets.emd_extrinsic_calib import load_emd_training_config
+
+    config = load_emd_training_config(
+        Path(__file__).resolve().parents[1] / "config/train_hdl64e_multi_extrinsic.yaml")
+    runtime = {"img_shape": None}
+    _configure_emd_spatial_geometry(runtime, config.contract)
+    assert runtime["img_shape"] == [380, 1280]
+    assert runtime["emd_resize_shape"] == [376, 1241]
+    assert runtime["emd_pad_shape"] == [380, 1280]
+    assert runtime["emd_image_scale_xy"] == [1.0, 1.0]
+    assert runtime["emd_crop_top_range"] == (0, 0)
+    assert runtime["emd_evaluation_crop"]["height"] == 380
+
+
+def test_training_padding_excludes_border_projections(monkeypatch):
+    import torch
+    import train_calibration as training
+
+    # One valid point and one point which projects into the right-hand padding.
+    points = torch.tensor([[10., 1250.], [10., 10.], [1., 1.], [1., 1.]])
+    sample = {
+        "rgb": [torch.zeros(380, 1280, 3)],
+        "point_cloud": [points],
+        "calib": [torch.tensor([1., 1., 0., 0., 0.])],
+        "rot_error": [torch.tensor([1., 0., 0., 0.])],
+        "tr_error": [torch.zeros(3)],
+    }
+
+    def depth_image(uv, depth, result, *args):
+        result[uv[:, 1].long(), uv[:, 0].long()] = depth
+        return result
+
+    monkeypatch.setattr(training.visibility, "depth_image", depth_image, raising=False)
+    config = {
+        "use_reflectance": False, "max_depth": 150.,
+        "normalize_images": False, "fourier_levels": -1,
+        "emd_resize_shape": [376, 1241], "emd_pad_shape": [380, 1280],
+        "emd_crop_top_range": (0, 0), "emd_crop_left_range": (0, 0),
+    }
+    depth, flow, mask, rgb = training.prepare_input(
+        config, "cpu", 0, [380, 1280], 0., sample, 1.)
+    assert depth.shape == (1, 380, 1280)
+    assert rgb.shape == (3, 380, 1280)
+    assert mask.sum() == 1
+    assert mask[10, 10] == 1
+    assert depth[0, 10, 1250] == 0
+    assert torch.count_nonzero(mask[376:]) == 0
+    assert torch.count_nonzero(mask[:, 1241:]) == 0
+    assert torch.count_nonzero(flow) == 0
 
 
 def test_random_crop_offset_uses_configured_bounds(monkeypatch):

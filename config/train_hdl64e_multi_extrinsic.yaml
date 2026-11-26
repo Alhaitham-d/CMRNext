@@ -1,0 +1,82 @@
+# Generated from 3DGS-Calib/configs/hdl64e_multi_t0.yaml (KITTI sequence 00).
+# python train_calibration.py --config config/train_hdl64e_multi_extrinsic.yaml \
+#   --level perturbed_t0 --img_shape 380 1280 --val_every 0 --max_depth 150
+schema_version: cmrnext_scene_calibration_v1
+
+dataset:
+  root: /root/autodl-tmp/3DGS-Calib/data_output/hdl64e_multi
+  source_mode: calibnet_stored_residuals_v1
+  training_semantics: nominal_to_true_residual_v1
+  target_network: calibnet
+  dummy_intensity: 0.0
+  scenes:
+    train:
+      - perturbed_t0/train/front_desk_center_1_camera2
+      - perturbed_t0/train/meeting_room_center_1_camera2
+      - perturbed_t0/train/plant_b_0_camera2
+      - perturbed_t0/train/statue_center_1_camera2
+      - perturbed_t0/train/wall_center_1_camera2
+      - perturbed_t0/train/zhili_2F_center_1_camera2
+      - perturbed_t0/train/iros_center_1_camera2
+      - perturbed_t0/train/hku_center_1_camera2
+      - perturbed_t0/train/zhixin_1f_center_1_camera2
+    validation: []
+    test:
+      - perturbed_t0/test/carpark_center_1_camera2
+
+  files:
+    calibration: calib.txt
+    nominal_extrinsic: nominal_extrinsic.txt
+    true_extrinsics: poses.txt
+    residuals: residuals.txt
+  sensor:
+    profile: kitti_odometry_00_rectified_hdl64e_idealized
+    camera:
+      width: 1241
+      height: 376
+      fx: 718.856
+      fy: 718.856
+      cx: 607.1928
+      cy: 185.2157
+      skew: 0.0
+    lidar:
+      rings: 64
+      points_per_ring: 2083
+      vertical_fov_deg: [-24.9, 2.0]
+      acquisition:
+        repeated_pattern: true
+        # The generator emits one deterministic 64*2083 grid per cloud.
+        # Its accumulation_duration=0.5 only affects non-repeating MID360.
+        # HDL64E does not record timing; leave timing values unspecified.
+  validation:
+    transform_atol: 1.0e-5
+    require_sequence_audit: true
+    require_continuous_coverage: false
+
+preprocessing:
+  resize_hw: [376, 1241]
+  # Black padding: bottom=4, right=39; K and T0 remain unchanged.
+  pad_hw: [380, 1280]
+  evaluation_crop:
+    top: 0
+    left: 0
+    height: 380
+    width: 1280
+
+augmentation:
+  color_jitter: true
+  geometric: false
+  crop_top: [0, 0]
+  crop_left: [0, 0]
+
+# Use stored delta = Ti @ inverse(T0): XYZ +/-0.4 m, Euler XYZ +/-20 deg.
+dynamic_nominal_augmentation:
+  enabled: false
+
+evaluation:
+  success_translation_m: 0.10
+  success_rotation_deg: 1.0
+  residual_magnitude_bins: [0.0, 0.1, 0.2, 0.4, 0.7]
+
+curriculum:
+  iter1: perturbed_t0

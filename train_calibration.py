@@ -162,22 +162,28 @@ def _configure_emd_spatial_geometry(_config, contract):
         _config: Resolved run options and runtime state.
         contract: Sensor, file layout, preprocessing, and extrinsic conventions.
     """
+    if _config.get("img_shape") is None:
+        _config["img_shape"] = (
+            [contract.pad_height, contract.pad_width]
+            if contract.pad_height is not None else [320, 960])
     train_height, train_width = (int(value) for value in _config["img_shape"])
-    if train_height % 64 != 0 or train_width % 64 != 0:
-        raise ValueError("EMD --img_shape 的高度和宽度必须是 64 的倍数")
+    if min(train_height, train_width) < 64:
+        raise ValueError("EMD --img_shape 的高度和宽度必须至少为 64")
     resize_height = int(contract.resize_height)
     resize_width = int(contract.resize_width)
+    frame_height = contract.pad_height or resize_height
+    frame_width = contract.pad_width or resize_width
     crop_ranges = (
         ("emd_crop_top_range", contract.crop_top_range,
-         resize_height - train_height),
+         frame_height - train_height),
         ("emd_crop_left_range", contract.crop_left_range,
-         resize_width - train_width),
+         frame_width - train_width),
     )
     for key, bounds, maximum in crop_ranges:
         if maximum < 0:
             raise ValueError(
                 f"EMD training crop {_config['img_shape']} exceeds "
-                f"resize shape {[resize_height, resize_width]}")
+                f"preprocessed shape {[frame_height, frame_width]}")
         if bounds is not None and bounds[1] > maximum:
             raise ValueError(
                 f"{key}={bounds} exceeds the valid [0, {maximum}] range")
@@ -196,12 +202,12 @@ def _configure_emd_spatial_geometry(_config, contract):
     else:
         crop_top, crop_left, crop_height, crop_width = (
             int(value) for value in crop_values)
-        if crop_height % 64 != 0 or crop_width % 64 != 0:
+        if min(crop_height, crop_width) < 64:
             raise ValueError(
-                "EMD 评估裁剪的高度和宽度必须是 64 的倍数")
-        if (crop_top + crop_height > resize_height
-                or crop_left + crop_width > resize_width):
-            raise ValueError("EMD evaluation crop exceeds resize shape")
+                "EMD 评估裁剪的高度和宽度必须至少为 64")
+        if (crop_top + crop_height > frame_height
+                or crop_left + crop_width > frame_width):
+            raise ValueError("EMD evaluation crop exceeds preprocessed shape")
         evaluation_crop = {
             "top": crop_top,
             "left": crop_left,
@@ -212,6 +218,8 @@ def _configure_emd_spatial_geometry(_config, contract):
     _config["emd_source_image_shape"] = [
         int(contract.camera_height), int(contract.camera_width)]
     _config["emd_resize_shape"] = [resize_height, resize_width]
+    _config["emd_pad_shape"] = (
+        None if contract.pad_height is None else [frame_height, frame_width])
     _config["emd_image_scale_xy"] = [
         resize_width / contract.camera_width,
         resize_height / contract.camera_height,
@@ -237,6 +245,9 @@ def prepare_input(
         spatial_mode: Spatial mode.
     """
     real_shape = [sample['rgb'][idx].shape[0], sample['rgb'][idx].shape[1], sample['rgb'][idx].shape[2]]
+    projection_shape = (
+        [*_config["emd_resize_shape"], 3]
+        if _config.get("emd_pad_shape") is not None else real_shape)
     sample['point_cloud'][idx] = sample['point_cloud'][idx].to(device)
     pc_rotated = sample['point_cloud'][idx].clone()
     reflectance = None
@@ -252,7 +263,7 @@ def prepare_input(
     pc_rotated = rotate_back(pc_rotated, RT)
     cam_params = sample['calib'][idx].to(device)
     cam_model = CameraModel().set_intrinsics(cam_params)
-    uv_lidar, depth, _, refl = cam_model.project_pytorch(pc_rotated, real_shape, reflectance)
+    uv_lidar, depth, _, refl = cam_model.project_pytorch(pc_rotated, projection_shape, reflectance)
     uv_lidar = uv_lidar.t().int().contiguous()
     depth_img = torch.zeros(real_shape[:2], device=device, dtype=torch.float)
     depth_img += 1000.
@@ -272,7 +283,7 @@ def prepare_input(
         depth_img_no_occlusion = torch.cat((depth_img_no_occlusion, refl_img.unsqueeze(0)))
     uv_lidar = uv_lidar[indexes]
     flow, _, new_indexes = get_flow_zforward(uv_lidar.float(), depth[indexes], RT, cam_model,
-                                             [real_shape[0], real_shape[1], 3],
+                                             projection_shape,
                                              scale_flow=False, reverse=False,
                                              get_valid_indexes=True)
     uv_flow = uv_lidar
@@ -587,7 +598,7 @@ def main(gpu, _config, common_seed, world_size):
         logger = init_logger(
             _config['log_file_resolved'], _config['resume'], True)
 
-    # Training and validation canvases differ but remain multiples of 64.
+    # Training and validation may use different canvas sizes.
     img_shape = _config['img_shape']
     evaluation_crop = _config.get("emd_evaluation_crop")
     eval_img_shape = (
@@ -1258,6 +1269,7 @@ def _write_training_dry_run(_config):
         'training_img_shape': list(_config['img_shape']),
         'emd_source_image_shape': _config.get('emd_source_image_shape'),
         'emd_resize_shape': _config.get('emd_resize_shape'),
+        'emd_pad_shape': _config.get('emd_pad_shape'),
         'emd_image_scale_xy': _config.get('emd_image_scale_xy'),
         'emd_evaluation_crop': _config.get('emd_evaluation_crop'),
         'emd_crop_top_range': _config.get('emd_crop_top_range'),
@@ -1343,7 +1355,8 @@ def real_main():
     parser.add_argument('--no_scheduler', default=False, action='store_true')
     parser.add_argument('--scheduler', type=str, default="cycle_one")
     parser.add_argument('--upsample_method', type=str, default="transposed")
-    parser.add_argument('--img_shape', type=int, nargs=2, default=[320, 960])
+    parser.add_argument('--img_shape', type=int, nargs=2, default=None,
+                        help='训练高度和宽度；默认使用 YAML pad_hw，否则为 320 960')
     parser.add_argument('--wandb', type=str2bool, nargs='?', const=True, default=False)
     parser.add_argument('--tensorboard', type=str2bool, nargs='?', const=True, default=True,
                         help='启用 TensorBoard 日志(默认开)')
@@ -1351,8 +1364,8 @@ def real_main():
                         help='TensorBoard 日志根目录，默认写到 <run_output_dir>/tb')
     parser.add_argument(
         '--tb_mount_root', type=str,
-        default=str(Path(__file__).resolve().parent / 'tf-logs'),
-        help='TensorBoard 服务监听目录；默认使用项目根目录下的 ./tf-logs')
+        default='/root/tf-logs',
+        help='TensorBoard 服务监听目录；默认使用 /root/tf-logs')
     parser.add_argument('--not_normalize_images', type=str2bool, nargs='?', const=True, default=False)
     parser.add_argument('--debug', action='store_true', default=False)
     parser.add_argument('--master_port', type=str, default=None)

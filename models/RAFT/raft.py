@@ -179,6 +179,13 @@ class CMRNext(nn.Module):
             test_mode: Test mode.
         """
 
+        # Encoders stride by eight. Keep the public input/output size arbitrary.
+        input_height, input_width = image1.shape[-2:]
+        pad_bottom, pad_right = -input_height % 8, -input_width % 8
+        if pad_bottom or pad_right:
+            image1 = F.pad(image1, (0, pad_right, 0, pad_bottom))
+            lidar_image = F.pad(lidar_image, (0, pad_right, 0, pad_bottom))
+
         hdim = self.hidden_dim
         cdim = self.context_dim
 
@@ -229,6 +236,9 @@ class CMRNext(nn.Module):
             else:
                 flow_up, uncertainty_up = self.upsample_flow(coords1 - coords0, up_mask, uncertainty)
 
+            flow_up = flow_up[..., :input_height, :input_width]
+            if uncertainty_up is not None:
+                uncertainty_up = uncertainty_up[..., :input_height, :input_width]
             flow_predictions.append(flow_up)
             flow_uncertainties.append(uncertainty_up)
 

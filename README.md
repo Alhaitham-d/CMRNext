@@ -74,6 +74,7 @@ Only one online perturbation section may be enabled. Stored multi-extrinsic eval
 | `config/train_mid360_single_extrinsic.yaml` | MID360 fixed `T0` with online per-axis perturbations |
 | `config/train_rs32_multi_extrinsic.yaml` | RS32 stored multi-extrinsic data with small online `T0` jitter |
 | `config/train_rs32_single_extrinsic.yaml` | RS32 fixed `T0` with online per-axis perturbations |
+| `config/train_hdl64e_multi_extrinsic.yaml` | KITTI 00 intrinsics with stored HDL64E residuals, padded to 380×1280 |
 | Training YAML files | Use the matching training YAML for evaluation; override scenes with `--scene-paths` |
 
 Examples use `schema_version: cmrnext_scene_calibration_v1`. The loader also accepts the old `cmrnext_emd_training_v2` schema. Replace `dataset.root`, scene lists, camera intrinsics, and acquisition values before a real run.
@@ -110,7 +111,21 @@ python train_calibration.py \
 
 Remove `--dry-run` after reviewing the report. `--train-scene-paths`, `--val-scene-paths`, and `--test-scene-paths` replace the corresponding YAML lists. If validation is empty, set `--val_every 0`.
 
-Outputs are written to `<savemodel>/<run_name>/` and include the training log, TensorBoard events, rolling checkpoints, and the last checkpoint. TensorBoard exposes each run through the project-root `tf-logs/<run_name>` link; override the service root with `--tb_mount_root` when needed. Use `--weights ... --resume` to restore optimizer and epoch state; add `--rebuild_scheduler true` when changing the total epoch budget.
+For the generated HDL64E data, run:
+
+~~~bash
+python train_calibration.py \
+  --config config/train_hdl64e_multi_extrinsic.yaml --level perturbed_t0 \
+  --img_shape 380 1280 --max_depth 150 --val_every 0 \
+  --gpu 0 --gpu_count 1 --batch_size 4 --num_worker 4 \
+  --run_name hdl64e_multi_380x1280 --dry-run
+~~~
+
+`preprocessing.pad_hw: [380, 1280]` pads the resized image on the bottom and right with black pixels. It preserves intrinsics and pixel coordinates; depth and flow supervision exclude the padded border. Padding cannot shrink an image. Without `--img_shape`, training uses `pad_hw` when configured, otherwise the existing 320×960 default. Cropping follows padding. The network temporarily pads to a multiple of eight internally and crops predictions back to the requested dimensions, allowing 380×1280 training and evaluation.
+
+This HDL64E YAML uses the stored `Ti @ inverse(T0)` residuals without additional online perturbations. Its explicit scene lists include `zhixin_1f` in training and `carpark` in testing. Validation is empty, so `--val_every 0` is required.
+
+Outputs are written to `<savemodel>/<run_name>/` and include the training log, TensorBoard events, rolling checkpoints, and the last checkpoint. TensorBoard is enabled by default for every training run and exposes each run through `/root/tf-logs/<run_name>` linking to its event directory; override the service root with `--tb_mount_root` when needed. Use `--weights ... --resume` to restore optimizer and epoch state; add `--rebuild_scheduler true` when changing the total epoch budget.
 
 ## Evaluation examples
 
