@@ -43,8 +43,9 @@ from datasets.emd_fixed_t0_online import (
 )
 from camera_model import CameraModel
 
-from models.get_model import get_model
+from models.get_model import calibration_model_config, get_model
 from quaternion_distances import quaternion_loss
+from uncertainty import resize_uncertainty, select_pnp_correspondences, validate_quantile
 
 import matplotlib
 matplotlib.use('Agg' if not os.environ.get('DISPLAY') else 'TkAgg')
@@ -2020,6 +2021,7 @@ def evaluate_calibration(_config, seed):
     """
     global EPOCH
 
+    quantile = validate_quantile(_config.get('quantile', 1.0))
     np.random.seed(seed)
     torch.random.manual_seed(seed)
     random.seed(seed)
@@ -2137,26 +2139,14 @@ def evaluate_calibration(_config, seed):
     _config['occlusion_kernel'] = 9
     _config['occlusion_threshold'] = 3.9999
     _config['scaled_gt'] = False
-    _config['uncertainty'] = False
-    _config['der_type'] = "NLL"
-    _config['unc_freeze'] = False
     _config['normalize_images'] = checkpoint['config']['normalize_images']
     _config['max_depth'] = checkpoint['config']['max_depth']
-    if 'uncertainty' in checkpoint['config']:
-        _config['uncertainty'] = checkpoint['config']['uncertainty']
     _config['fourier_levels'] = -1
     if 'fourier_levels' in checkpoint['config']:
         _config['fourier_levels'] = checkpoint['config']['fourier_levels']
     _config['num_scales'] = 1
     if 'num_scales' in checkpoint['config']:
         _config['num_scales'] = checkpoint['config']['num_scales']
-    if 'der_type' in checkpoint['config']:
-        _config['der_type'] = checkpoint['config']['der_type']
-    if 'unc_freeze' in checkpoint['config']:
-        _config['unc_freeze'] = checkpoint['config']['unc_freeze']
-    _config['context_encoder'] = 'rgb'
-    if 'context_encoder' in checkpoint['config']:
-        _config['context_encoder'] = checkpoint['config']['context_encoder']
 
     mean_torch = torch.tensor([0.485, 0.456, 0.406]).to(device)
     std_torch = torch.tensor([0.229, 0.224, 0.225]).to(device)
@@ -2340,13 +2330,18 @@ def evaluate_calibration(_config, seed):
                     '按兼容的跨训练域权重继续评估: '
                     f'{_config["weights"][i]}'
                 )
-        model = get_model(_config, img_shape)
-        saved_state_dict = checkpoint['state_dict']
-        clean_state_dict = saved_state_dict
-        model.load_state_dict(clean_state_dict, strict=False)
+        model_config = calibration_model_config(_config, checkpoint['config'])
+        model = get_model(model_config, img_shape)
+        model.load_state_dict(checkpoint['state_dict'], strict=True)
         model = model.to(device)
         model.eval()
         models.append(model)
+    legacy_random = not any(model.with_uncertainty for model in models)
+    pnp_selection_summary = [
+        {'stage': int(stage), 'uncertainty': model.with_uncertainty,
+         'frames': 0, 'candidates': 0, 'retained': 0, 'fallbacks': 0}
+        for stage, model in zip(cascade_stages, models)
+    ]
 
     errors_r = []
     errors_t = []
@@ -2597,11 +2592,10 @@ def evaluate_calibration(_config, seed):
                 # Upsample flow when needed.
                 if _config['dataset'] in ['argoverse', 'pandaset'] or _config['downsample']:
                     predicted_flow = list(predicted_flow)
-                    predicted_flow[-1] *= 2
-                    predicted_flow[-1] = F.interpolate(predicted_flow[-1], scale_factor=2, mode='bilinear')
-                    if _config['uncertainty']:
-                        predicted_uncertainty[-1] = F.interpolate(predicted_uncertainty[-1], scale_factor=2,
-                                                                  mode='bilinear')
+                    predicted_flow[-1] = F.interpolate(predicted_flow[-1] * 2, scale_factor=2, mode='bilinear')
+                    if predicted_uncertainty[-1] is not None:
+                        predicted_uncertainty[-1] = resize_uncertainty(
+                            predicted_uncertainty[-1], predicted_flow[-1].shape[-2:])
 
             up_flow = predicted_flow[-1]
 
@@ -2626,29 +2620,27 @@ def evaluate_calibration(_config, seed):
                         flow_mask.sum().item())
                 break
 
-            if _config['uncertainty']:
-                sum_uncertainty = predicted_uncertainty[-1][0, 0] + predicted_uncertainty[-1][0, 1]
-                mean_uncertainty = sum_uncertainty * flow_mask
-                try:
-                    mean_uncertainty = np.quantile(mean_uncertainty[flow_mask != 0].detach().cpu().numpy(),
-                                                   _config['quantile'])
-                except:
-                    pass
-                valid_indexes = valid_indexes & (sum_uncertainty[uv[:, 1], uv[:, 0]] < mean_uncertainty)
-
             # Check only pixels inside the image.
             valid_indexes = valid_indexes & (new_uv[:, 0] < flow_mask.shape[1])
             valid_indexes = valid_indexes & (new_uv[:, 1] < flow_mask.shape[0])
             valid_indexes = valid_indexes & (new_uv[:, 0] >= 0)
             valid_indexes = valid_indexes & (new_uv[:, 1] >= 0)
-            new_uv = new_uv[valid_indexes]
-
-            valid_indexes2 = torch.ones(new_uv.shape[0], dtype=torch.bool).cuda()
-
-            new_uv = new_uv[valid_indexes2]
+            sigma = predicted_uncertainty[-1]
+            sigma_at_projection = (sigma[0, :, uv[:, 1], uv[:, 0]].T
+                                   if quantile < 1.0 and sigma is not None else None)
+            selected, selection = select_pnp_correspondences(
+                valid_indexes, sigma_at_projection, quantile, legacy_random=legacy_random)
+            selection_totals = pnp_selection_summary[iteration]
+            selection_totals['frames'] += 1
+            selection_totals['candidates'] += selection['candidates']
+            selection_totals['retained'] += selection['retained']
+            selection_totals['fallbacks'] += int(selection['fallback'])
+            if frame_records and frame_records[-1].get('batch_idx') == batch_idx:
+                frame_records[-1].setdefault('pnp_selection', {})[f'iter{iteration + 1}'] = selection
+            new_uv = new_uv[selected]
 
             points_2d = new_uv.cpu().numpy()
-            obj_coord = points_3D[valid_indexes][valid_indexes2][:, :3].cpu().numpy()
+            obj_coord = points_3D[selected, :3].cpu().numpy()
             obj_coord_zforward = np.zeros(obj_coord.shape)
             obj_coord_zforward[:, 0] = obj_coord[:, 0]
             obj_coord_zforward[:, 1] = obj_coord[:, 1]
@@ -2672,15 +2664,6 @@ def evaluate_calibration(_config, seed):
                     frame_records[-1]['pnp_correspondence_count'] = int(
                         obj_coord_zforward.shape[0])
                 break
-
-            if _config['quantile'] < 1.0 and not _config['uncertainty']:
-                num_corr = points_2d.shape[0]
-                corr_to_keep = list(range(num_corr))
-                random.shuffle(corr_to_keep)
-                num_corr_to_keep = int(num_corr * _config['quantile'])
-                if num_corr_to_keep > 10:
-                    points_2d = points_2d[corr_to_keep[:num_corr_to_keep]]
-                    obj_coord_zforward = obj_coord_zforward[corr_to_keep[:num_corr_to_keep]]
 
             # Refine the relative transform from CMRNext correspondences.
             cuda_pnp = cv2.pythoncuda.cudaPnP(obj_coord_zforward.astype(np.float32).copy(),
@@ -2719,7 +2702,7 @@ def evaluate_calibration(_config, seed):
             list_quats[iteration + 1].append(R_composed.cpu().numpy())
 
             # Compute the final camera-LiDAR matrix.
-            points_3D_orig = torch.mm(extrinsic_prediction[-2].to(points_3D.device), points_3D[valid_indexes].T).T
+            points_3D_orig = torch.mm(extrinsic_prediction[-2].to(points_3D.device), points_3D[selected].T).T
             points_3D_orig = torch.mm(extrinsic_error[0], points_3D_orig.T).T
             points_3D_orig = rotate_forward(points_3D_orig, sample['cam2vel'][0].to(points_3D_orig.device))
             final_correspondences = new_uv, points_3D_orig
@@ -3247,6 +3230,7 @@ def evaluate_calibration(_config, seed):
                 'init_perturbation': init_perturbation,
                 'weights': _config['weights'],
                 'cascade_stages': cascade_stages,
+                'pnp_selection': {'quantile': quantile, 'stages': pnp_selection_summary},
                 'checkpoint_training_domains': checkpoint_training_domains,
                 'evaluation_data_domain': ({
                     'level': _config['emd_level'],
@@ -4561,7 +4545,8 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--deterministic', type=str2bool, nargs='?', const=True, default=False)
     parser.add_argument('--save_file', type=str, nargs='?', default=None)
-    parser.add_argument('--quantile', type=float, default=1.0)
+    parser.add_argument('--quantile', type=validate_quantile, default=1.0,
+                        help='Fraction of lowest-uncertainty PnP matches to keep (1.0 disables filtering)')
     parser.add_argument('--downsample', type=str2bool, nargs='?', const=True, default=False)
     parser.add_argument('--viz', type=str2bool, nargs='?', const=True, default=False)
     parser.add_argument('--viz_dir', type=str, default=None,

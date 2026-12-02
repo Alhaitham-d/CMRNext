@@ -13,6 +13,7 @@ The original CMRNext paper, models, localization code, and experimental claims b
 | Extrinsic targets | Dataset calibration with random perturbations | Stored `T0`/per-frame `Ti`, fixed `T0`, or perturbations sampled around each `Ti` |
 | Geometry | Dataset-specific behavior | `delta = Ti @ inverse(T0)`, with `delta @ T0 = Ti` |
 | Evaluation | Direct evaluator calls | `python test.py` for scenes, KITTI fixed cameras, and the original KITTI perturbation benchmark |
+| Match uncertainty | Two-axis uncertainty trained with masked NLL | Fine-tune from flow-only checkpoints and optionally filter uncertain matches before calibration PnP |
 | Reproducibility | Dataset-dependent | Explicit scenes, seed, dry-run, logs, checkpoint-stage mapping, and `errors.json` |
 
 Training now uses `python train_calibration.py` and the scene contract below. KITTI, Argoverse, and PandaSet code remains available for upstream inference and localization use, but the current training entry point does not accept those raw datasets.
@@ -127,11 +128,99 @@ This HDL64E YAML uses the stored `Ti @ inverse(T0)` residuals without additional
 
 Outputs are written to `<savemodel>/<run_name>/` and include the training log, TensorBoard events, rolling checkpoints, and the last checkpoint. TensorBoard is enabled by default for every training run and exposes each run through `/root/tf-logs/<run_name>` linking to its event directory; override the service root with `--tb_mount_root` when needed. Use `--weights ... --resume` to restore optimizer and epoch state; add `--rebuild_scheduler true` when changing the total epoch budget.
 
+### Correspondence uncertainty
+
+The CMRNext paper (Sections III-C, III-D, and IV-B) trains each flow model in two steps: 150 epochs with MAE, then 50 epochs of joint fine-tuning with masked negative log-likelihood (NLL). This repository follows the upstream implementation: it sums the Gaussian NLL for each axis, equivalent to a 2D Gaussian with diagonal covariance. If you already have a flow-only checkpoint, skip the first step and use that checkpoint for fine-tuning.
+
+Each RAFT iteration predicts a displacement `(du, dv)` and two matching-error standard deviations `(sigma_u, sigma_v)`, measured in pixels at the prediction resolution. These are **not** 0–1 confidence scores or uncertainty estimates for the final extrinsic matrix. The output maps are dense, but training supervises only valid LiDAR correspondences, and calibration reads the uncertainty at the source projection of each candidate 3D point.
+
+#### 1. Train a flow-only checkpoint with MAE
+
+From the repository root, set `dataset.root` and the training scenes in the MID360 YAML, or override the scenes with `--train-scene-paths`. The example YAML has no validation scenes, so all commands below use `--val_every 0`. To enable validation, configure a validation split or pass `--val-scene-paths /path/to/validation_scene` and change `--val_every 0` to `--val_every 1`. Add `--dry-run` to check each command before launching CUDA.
+
+~~~bash
+python train_calibration.py \
+  --config config/train_mid360_multi_extrinsic.yaml --level perturbed_t0 \
+  --img_shape 576 768 --gpu 0 --gpu_count 1 --batch_size 4 --seed 42 \
+  --epochs 150 --val_every 0 \
+  --savemodel checkpoints --run_name flow
+~~~
+
+Without `--uncertainty`, this run uses MAE and writes `checkpoints/flow/last_iter_checkpoint.tar` for the next step.
+
+#### 2. Fine-tune jointly with NLL
+
+Use the same model settings, training level, and preprocessing as the flow checkpoint. If you skipped step 1, replace the `--weights` path with your existing flow-only checkpoint.
+
+~~~bash
+python train_calibration.py \
+  --config config/train_mid360_multi_extrinsic.yaml --level perturbed_t0 \
+  --img_shape 576 768 --gpu 0 --gpu_count 1 --batch_size 4 --seed 42 \
+  --weights checkpoints/flow/last_iter_checkpoint.tar \
+  --uncertainty --epochs 50 --val_every 0 \
+  --savemodel checkpoints --run_name flow_nll
+~~~
+
+**Do not pass `--resume` for the MAE-to-NLL transition.** The new run preserves the flow weights, initializes only the two added output channels, and starts at epoch 0 with a new optimizer and scheduler. The entire network is trainable: leave `--unc_freeze` off and keep the default `--weight_nll -1` for pure NLL. Without `--uncertainty`, training still uses the existing MAE loss.
+
+Validation reports `val/NLL`, `val/EPE` (flow endpoint error in pixels), and `val/ECE_u` / `val/ECE_v` (how closely predicted Gaussian quantiles match observed coverage on each axis). TensorBoard also shows the uncertainty map and its valid-point-masked version. The best validation NLL checkpoint is named `checkpoint_*_nll_*.tar`; `last_iter_checkpoint.tar` always contains the most recent training state. With no validation scenes, pass `--val_every 0` and use a rolling or last checkpoint instead.
+
+#### Resume an existing NLL run
+
+Use the same settings and run name, but point `--weights` to that run's NLL checkpoint and add `--resume`. For example, to continue the 50-epoch run above:
+
+~~~bash
+python train_calibration.py \
+  --config config/train_mid360_multi_extrinsic.yaml --level perturbed_t0 \
+  --img_shape 576 768 --gpu 0 --gpu_count 1 --batch_size 4 --seed 42 \
+  --weights checkpoints/flow_nll/last_iter_checkpoint.tar \
+  --uncertainty --resume --epochs 50 --val_every 0 \
+  --savemodel checkpoints --run_name flow_nll
+~~~
+
+`--epochs` is the **total** epoch budget, not the number of additional epochs. Keep it unchanged to restore the original OneCycleLR schedule; when extending it, pass `--rebuild_scheduler true` to start a new schedule. Continue to pass `--uncertainty` when resuming this mode.
+
 ## Evaluation examples
 
 List checkpoints in cascade order. `--start-stage` is the stage number of the first checkpoint.
 
 `scene` is the required subcommand for explicit scene evaluation; it selects the evaluator mode after `test.py`. Other modes use their own subcommand, such as `kitti` or `kitti-perturbed`.
+
+### Filter matches before PnP
+
+Use `--quantile` with `test.py scene`, `test.py kitti`, or `test.py kitti-perturbed`. The evaluator reads the model type from each checkpoint; do not pass `--uncertainty` to `test.py`. This option does not change the map-localization pipeline.
+
+| Setting | Calibration behavior |
+|---|---|
+| `--quantile 1.0` (default) | Use all geometrically valid matches, even when the model predicts uncertainty. |
+| `--quantile 0.75` with an NLL checkpoint | After projection and image-boundary checks, rank matches by `sigma_u + sigma_v` and retain up to the lowest-scoring 75%. |
+| `--quantile < 1` with mixed checkpoints | Filter NLL stages only. Flow-only stages in the same cascade still use all valid matches. |
+| `--quantile < 1` with only flow checkpoints | Use legacy random subsampling instead of uncertainty ranking. |
+
+The retention fraction must be in `(0, 1]`. Non-finite or non-positive standard deviations are excluded during ranking. If filtering would leave fewer than 10 matches, the evaluator falls back to the unfiltered set; if that set also has fewer than 10 matches, PnP cannot run for that stage. Both the stage PnP and the final absolute-pose PnP use the same selected correspondences. This is point selection, not uncertainty weighting of the PnP+RANSAC objective. Mixed cascades must share the LiDAR feature settings (Fourier levels and use of reflectance).
+
+To measure what filtering adds, compare the **same NLL checkpoint** with filtering off and on. A third run with the original MAE checkpoint isolates the effect of fine-tuning. Hold scenes, seed, starting stage, and preprocessing fixed, and use separate reports:
+
+~~~bash
+flow_weights=checkpoints/flow/last_iter_checkpoint.tar
+nll_weights=checkpoints/flow_nll/last_iter_checkpoint.tar
+
+for mode in flow_baseline nll_all nll_top75; do
+  case "$mode" in
+    flow_baseline) weights="$flow_weights"; quantile=1.0 ;;
+    nll_all)       weights="$nll_weights"; quantile=1.0 ;;
+    nll_top75)     weights="$nll_weights"; quantile=0.75 ;;
+  esac
+  python test.py scene \
+    --config config/train_mid360_multi_extrinsic.yaml --level perturbed_t0 \
+    --scene-paths /path/to/held_out_scene \
+    --weights "$weights" --quantile "$quantile" --start-stage 1 --seed 42 --gpu 0 \
+    --errors-json "evaluation_reports/uncertainty/$mode/errors.json" \
+    --log-file "evaluation_reports/uncertainty/$mode/evaluation.log"
+done
+~~~
+
+In `errors.json`, compare `aggregate` for translation and rotation errors, `n_frames_failed` and `failed_frames` for incomplete estimates, and `pnp_selection.stages` for candidate, retained, and fallback counts. `flow_epe` measures matching error **before** PnP filtering: for the same checkpoint at a single stage it should not depend on `--quantile`; later stages in a cascade can differ because filtering changes their input pose. Evaluate on held-out data before choosing a retention fraction: fewer matches can reduce outliers, but can also remove useful geometric coverage.
 
 ### Explicit scene evaluation
 

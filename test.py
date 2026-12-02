@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from datasets.emd_extrinsic_calib import load_emd_training_config
+from uncertainty import validate_quantile
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -46,6 +47,11 @@ def _require_weights(weights: Sequence[str]) -> list[str]:
     return resolved
 
 
+def _quantile_args(quantile: float) -> list[str]:
+    fraction = validate_quantile(quantile)
+    return ['--quantile', str(fraction)] if fraction != 1.0 else []
+
+
 def build_emd_test_args(
         weights: Sequence[str],
         *,
@@ -59,6 +65,7 @@ def build_emd_test_args(
         num_workers: int = 4,
         seed: int = 42,
         max_frames: Optional[int] = None,
+        quantile: float = 1.0,
 ) -> list[str]:
     """Build evaluator arguments for an explicitly selected scene cascade.
 
@@ -105,6 +112,7 @@ def build_emd_test_args(
         "--num_worker", str(num_workers),
         "--seed", str(seed),
         "--errors_json", str(errors_json),
+        *_quantile_args(quantile),
     ]
     arguments.extend(["--emd_scene_paths", *[str(path) for path in scene_paths]])
     if max_frames is not None:
@@ -131,6 +139,7 @@ def build_kitti_fixed_nominal_test_args(
         start_stage: int = 1,
         num_workers: int = 4,
         seed: int = 42,
+        quantile: float = 1.0,
 ) -> list[str]:
     """Build KITTI arguments using target-camera Ti and the other camera calibration as fixed T0.
 
@@ -179,6 +188,7 @@ def build_kitti_fixed_nominal_test_args(
         "--num_worker", str(num_workers),
         "--seed", str(seed),
         "--errors_json", str(errors_json),
+        *_quantile_args(quantile),
     ]
 
 
@@ -195,6 +205,7 @@ def build_kitti_sampled_perturbation_test_args(
         max_r: float = 20.0,
         num_workers: int = 4,
         seed: int = 42,
+        quantile: float = 1.0,
 ) -> list[str]:
     """Build arguments for the original CMRNext KITTI perturbation benchmark.
 
@@ -242,6 +253,7 @@ def build_kitti_sampled_perturbation_test_args(
         "--num_worker", str(num_workers),
         "--seed", str(seed),
         "--errors_json", str(errors_json),
+        *_quantile_args(quantile),
     ]
 
 
@@ -491,6 +503,7 @@ def run_emd_test(
         dry_run: bool = False,
         overwrite: bool = False,
         max_frames: Optional[int] = None,
+        quantile: float = 1.0,
 ) -> Optional[subprocess.CompletedProcess]:
     """Run scene evaluation through the canonical evaluator entry point.
 
@@ -530,6 +543,7 @@ def run_emd_test(
         num_workers=num_workers,
         seed=seed,
         max_frames=max_frames,
+        quantile=quantile,
     )
     return _run_evaluator(
         arguments, log_file=log_file, gpu=gpu, dry_run=dry_run,
@@ -552,6 +566,7 @@ def run_kitti_fixed_nominal_test(
         gpu: Optional[str] = "0",
         dry_run: bool = False,
         overwrite: bool = False,
+        quantile: float = 1.0,
 ) -> Optional[subprocess.CompletedProcess]:
     """Run KITTI evaluation with distinct target and fixed nominal cameras.
 
@@ -589,6 +604,7 @@ def run_kitti_fixed_nominal_test(
         start_stage=start_stage,
         num_workers=num_workers,
         seed=seed,
+        quantile=quantile,
     )
     return _run_evaluator(
         arguments, log_file=log_file, gpu=gpu, dry_run=dry_run,
@@ -612,6 +628,7 @@ def run_kitti_sampled_perturbation_test(
         gpu: Optional[str] = "0",
         dry_run: bool = False,
         overwrite: bool = False,
+        quantile: float = 1.0,
 ) -> Optional[subprocess.CompletedProcess]:
     """Run KITTI evaluation with the original sampled perturbations.
 
@@ -651,6 +668,7 @@ def run_kitti_sampled_perturbation_test(
         max_r=max_r,
         num_workers=num_workers,
         seed=seed,
+        quantile=quantile,
     )
     return _run_evaluator(
         arguments, log_file=log_file, gpu=gpu, dry_run=dry_run,
@@ -806,6 +824,7 @@ def run_post_training_suite(
         seed: int = 42,
         gpu: Optional[str] = "0",
         dry_run: bool = False,
+        quantile: float = 1.0,
 ) -> None:
     """Evaluate explicit generated scenes before KITTI cases and then archive the training and evaluation artifacts.
 
@@ -843,6 +862,7 @@ def run_post_training_suite(
         seed=seed,
         gpu=gpu,
         dry_run=dry_run,
+        quantile=quantile,
     )
     for case in kitti_cases:
         run_kitti_fixed_nominal_test(
@@ -859,6 +879,7 @@ def run_post_training_suite(
             seed=seed,
             gpu=gpu,
             dry_run=dry_run,
+            quantile=quantile,
         )
 
     for case in kitti_sampled_cases:
@@ -877,6 +898,7 @@ def run_post_training_suite(
             seed=seed,
             gpu=gpu,
             dry_run=dry_run,
+            quantile=quantile,
         )
 
 
@@ -898,6 +920,8 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--start-stage", type=int, choices=[1, 2, 3], default=1)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--quantile", type=validate_quantile, default=1.0,
+                        help="PnP 保留最低不确定性匹配点的比例；1.0 不筛点")
     parser.add_argument("--gpu", default="0")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
@@ -1094,6 +1118,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "start_stage": args.start_stage,
         "num_workers": args.num_workers,
         "seed": args.seed,
+        "quantile": args.quantile,
         "gpu": args.gpu,
         "dry_run": args.dry_run,
         "overwrite": args.overwrite,

@@ -153,7 +153,7 @@ class CMRNext(nn.Module):
                 up_uncertainty = up_uncertainty.view(N, 2, 9, 1, 1, H, W)
                 up_uncertainty = torch.sum(mask * up_uncertainty, dim=2)
                 up_uncertainty = up_uncertainty.permute(0, 1, 4, 2, 5, 3)
-                up_uncertainty = up_uncertainty.reshape(N, 2, 8*H, 8*W)
+                up_uncertainty = up_uncertainty.reshape(N, 2, 8*H, 8*W).clamp_min(1e-6)
             
             elif self.unc_type == "DER":
                 up_uncertainty = F.unfold(uncertainty, [3, 3], padding=1)

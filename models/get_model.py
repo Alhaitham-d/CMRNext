@@ -3,7 +3,50 @@
 
 from argparse import Namespace
 
+import torch
+
 from models.RAFT.raft import CMRNext
+
+
+def load_training_weights(model, checkpoint, *, resume=False):
+    """Strictly load matching weights or expand a flow-only RAFT output head."""
+    config = checkpoint.get('config', {})
+    source_uncertainty = bool(config.get('uncertainty', False))
+    if source_uncertainty and (config.get('unc_freeze', False)
+                               or config.get('der_type', 'NLL') != 'NLL'):
+        raise ValueError('Training requires a shared-head NLL checkpoint')
+    if model.with_uncertainty != source_uncertainty:
+        if resume or source_uncertainty:
+            raise ValueError('Checkpoint uncertainty mode does not match training mode')
+        state = checkpoint['state_dict'].copy()
+        prefix = 'update_block.flow_head.conv2.'
+        with torch.no_grad():
+            for suffix in ('weight', 'bias'):
+                key = prefix + suffix
+                expanded = model.state_dict()[key].clone()
+                original = state[key]
+                if original.shape != expanded[:2].shape:
+                    raise ValueError(f'Cannot expand incompatible flow head: {key}')
+                expanded[:2].copy_(original)
+                state[key] = expanded
+        model.load_state_dict(state, strict=True)
+    else:
+        model.load_state_dict(checkpoint['state_dict'], strict=True)
+
+
+def calibration_model_config(config, checkpoint_config):
+    """Resolve each cascade member's model architecture independently."""
+    resolved = dict(config)
+    for key, default in (('uncertainty', False), ('unc_freeze', False),
+                         ('der_type', 'NLL'), ('context_encoder', 'rgb'),
+                         ('fourier_levels', -1), ('use_reflectance', False)):
+        resolved[key] = checkpoint_config.get(key, default)
+    for key in ('fourier_levels', 'use_reflectance'):
+        if resolved[key] != config[key]:
+            raise ValueError(f'Cascade checkpoints must share {key} for projection preprocessing')
+    if resolved['uncertainty'] and resolved['der_type'] != 'NLL':
+        raise ValueError('Calibration uncertainty filtering requires an NLL checkpoint')
+    return resolved
 
 
 def get_model(_config, img_shape):

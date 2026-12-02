@@ -51,11 +51,11 @@ from datasets.emd_fixed_t0_online import (
     load_per_ti_online_perturbation_config,
 )
 from camera_model import CameraModel
-from flow_losses import RAFT_loss2
+from flow_losses import RAFT_loss2, gaussian_coverage_counts, valid_flow_mask
 from utils import resize_dense_vector
-from models.get_model import get_model
+from models.get_model import get_model, load_training_weights
 from utils import merge_inputs, rotate_back, get_flow_zforward, \
-    init_logger, get_ECE
+    init_logger
 from flow_vis import flow_to_color
 
 torch.backends.cudnn.benchmark = True
@@ -91,7 +91,7 @@ def uncertainty_to_color(_tensor, mask=None):
     if mask is not None:
         total_uncertainty = total_uncertainty * mask[0]
     total_uncertainty -= torch.min(total_uncertainty)
-    total_uncertainty /= torch.max(total_uncertainty)
+    total_uncertainty /= torch.max(total_uncertainty).clamp_min(1e-6)
     jet = cm.get_cmap('jet')
     color = jet(total_uncertainty)
     color = color[:, :, :3]
@@ -420,11 +420,15 @@ def test(model, rgb_img, lidar_img, target_flow, target_mask, log_image, _config
     epe = metrics['epe']
     f1 = metrics['f1']
 
-    # Compute expected calibration error.
-    ece_dict, ece_u, ece_v = None, None, None
+    weight = metrics['num_valid'] if _config['uncertainty'] else int(metrics['num_valid'] > 0)
+    stats = torch.stack((total_loss, epe, f1)).to(torch.float64) * weight
+    stats = torch.cat((stats, stats.new_tensor([weight])))
     if _config['uncertainty']:
-        ece_u, ece_v = get_ECE(predicted_flow[-1], predicted_uncertainty[-1], target_flow[0], target_mask[0],
-                               loss_type=_config['der_type'])
+        probs = torch.linspace(0, 1, 41, device=stats.device)
+        counts = gaussian_coverage_counts(
+            predicted_flow[-1], predicted_uncertainty[-1], target_flow[0],
+            valid_flow_mask(target_flow[0], target_mask[0]), probs)
+        stats = torch.cat((stats, counts.flatten().to(stats.dtype)))
 
     # Log visualizations.
     if log_image:
@@ -506,7 +510,7 @@ def test(model, rgb_img, lidar_img, target_flow, target_mask, log_image, _config
                     TB_WRITER.add_images('val/uncertainty_masked', _stack_for_tb(tb_unc_masked_np), EPOCH)
 
     del predicted_flow
-    return total_loss.detach(), epe.detach(), ece_u, ece_v, ece_dict, f1
+    return stats.detach()
 
 
 def main(gpu, _config, common_seed, world_size):
@@ -625,20 +629,12 @@ def main(gpu, _config, common_seed, world_size):
 
     model = get_model(_config, img_shape)
 
-    # Load model weights when resuming.
+    checkpoint = None
     if _config['weights'] is not None:
         if rank == 0:
             logger.info(f"Loading weights from {_config['weights']}")
         checkpoint = torch.load(_config['weights'], map_location='cpu')
-        saved_state_dict = checkpoint['state_dict']
-        clean_state_dict = saved_state_dict
-        if not _config['unc_freeze'] or _config['finetune']:
-            model.load_state_dict(clean_state_dict, strict=True)
-        else:
-            model.load_state_dict(clean_state_dict, strict=False)
-            for name, param in model.named_parameters():
-                if 'update_block_unc' not in name:
-                    param.requires_grad = False
+        load_training_weights(model, checkpoint, resume=_config['resume'])
     
     model.train()
     model = DistributedDataParallel(model.to(device), device_ids=[rank], output_device=rank,
@@ -656,22 +652,27 @@ def main(gpu, _config, common_seed, world_size):
 
     # Restore optimizer and scheduler state.
     resumed_ckpt = None
-    resumed_best_val_epe = 10000.0
+    metric_name = 'nll' if _config['uncertainty'] else 'epe'
+    best_metric_key = f'best_val_{metric_name}'
+    best_metric = float('inf')
     resumed_best_checkpoint = None
-    if _config['weights'] is not None and _config['resume']:
-        resumed_ckpt = torch.load(_config['weights'], map_location='cpu')
+    if _config['resume']:
+        resumed_ckpt = checkpoint
         opt_state_dict = resumed_ckpt['optimizer']
         optimizer.load_state_dict(opt_state_dict)
+        if _config['amp'] and resumed_ckpt.get('scaler'):
+            scaler.load_state_dict(resumed_ckpt['scaler'])
         starting_epoch = resumed_ckpt['epoch'] + 1
-        stored_best = resumed_ckpt.get('best_val_epe')
+        stored_best = resumed_ckpt.get(best_metric_key)
         if stored_best is None:
-            stored_best = resumed_ckpt.get('val_epe')
+            stored_best = resumed_ckpt.get(f'val_{metric_name}')
         if stored_best is not None and np.isfinite(float(stored_best)):
-            resumed_best_val_epe = float(stored_best)
+            best_metric = float(stored_best)
 
         # A checkpoint from a skipped-validation epoch has no val_epe.
         # Recover the historical best from stable checkpoint names.
-        best_pattern = re.compile(r'^checkpoint_\d+_([0-9]+(?:\.[0-9]+)?)\.tar$')
+        metric_prefix = 'nll_' if _config['uncertainty'] else ''
+        best_pattern = re.compile(rf'^checkpoint_\d+_{metric_prefix}(-?[0-9]+(?:\.[0-9]+)?)\.tar$')
         best_checkpoint_metric = float('inf')
         for checkpoint_path in glob.glob(
                 os.path.join(_config['savemodel'], 'checkpoint_*.tar')):
@@ -682,8 +683,9 @@ def main(gpu, _config, common_seed, world_size):
             if candidate < best_checkpoint_metric:
                 best_checkpoint_metric = candidate
                 resumed_best_checkpoint = checkpoint_path
-            if candidate < resumed_best_val_epe:
-                resumed_best_val_epe = candidate
+            if stored_best is None:
+                best_metric = min(best_metric, candidate)
+    del checkpoint
 
     if rank == 0:
         logger.info('Number of model parameters: {}'.format(sum([p.data.nelement() for p in model.parameters()])))
@@ -692,7 +694,6 @@ def main(gpu, _config, common_seed, world_size):
         wandb.watch(model)
 
     start_full_time = time.time()
-    BEST_VAL_EPE = resumed_best_val_epe if (_config['weights'] is not None and _config['resume']) else 10000.
     old_save_filename = resumed_best_checkpoint
 
     def _atomic_save(obj, path):
@@ -864,6 +865,7 @@ def main(gpu, _config, common_seed, world_size):
             ckpt_total_steps = ckpt_scheduler.get('total_steps') if ckpt_scheduler is not None else None
             if ckpt_scheduler is not None and not _config['rebuild_scheduler'] and ckpt_total_steps == scheduler_total_steps:
                 scheduler.load_state_dict(ckpt_scheduler)
+                optimizer.load_state_dict(resumed_ckpt['optimizer'])
                 if rank == 0:
                     logger.info("Restored scheduler state from checkpoint")
             elif rank == 0:
@@ -976,41 +978,35 @@ def main(gpu, _config, common_seed, world_size):
             del target_flow1
             del rgb_input, lidar_input
 
-        train_num_batches = batch_idx
+        train_num_batches = train_steps_per_epoch
         if rank == 0:
             logger.info("------------------------------------")
             logger.info('epoch %d total training loss = %.3f, total training epe = %.3f' %
-                        (epoch, total_train_loss / batch_idx, total_train_epe / batch_idx))
+                        (epoch, total_train_loss / train_num_batches, total_train_epe / train_num_batches))
             logger.info('Total epoch time = %.2f' % (time.time() - epoch_start_time))
             logger.info("------------------------------------")
             if _config['wandb']:
-                wandb.log({'Total training loss': total_train_loss / batch_idx, 'epoch': epoch}, commit=False)
-                wandb.log({'Total training EPE': total_train_epe / batch_idx}, commit=False)
+                wandb.log({'Total training loss': total_train_loss / train_num_batches, 'epoch': epoch}, commit=False)
+                wandb.log({'Total training EPE': total_train_epe / train_num_batches}, commit=False)
             if TB_WRITER is not None:
-                TB_WRITER.add_scalar('train/Loss', total_train_loss / batch_idx, epoch)
-                TB_WRITER.add_scalar('train/EPE', total_train_epe / batch_idx, epoch)
+                TB_WRITER.add_scalar('train/Loss', total_train_loss / train_num_batches, epoch)
+                TB_WRITER.add_scalar('train/EPE', total_train_epe / train_num_batches, epoch)
 
         # Validate.
         do_validate = (_config['val_every'] > 0 and
                        (epoch == starting_epoch or (epoch + 1) % _config['val_every'] == 0
                         or epoch == _config['epochs'] - 1))
-        total_test_loss = None
-        total_test_epe = None
+        val_loss = None
         val_epe = None
+        val_nll = None
         if do_validate:
-            total_test_loss = 0.
-            total_test_epe = 0.
-            total_test_f1 = 0.
-            total_test_ece_u = 0.
-            total_test_ece_v = 0.
-
-            local_loss = 0.0
+            val_stats = torch.zeros(86 if _config['uncertainty'] else 4,
+                                    dtype=torch.float64, device=device)
             val_iter = enumerate(TestImgLoader)
             if rank == 0:
                 val_iter = tqdm(val_iter, total=len(TestImgLoader),
                                 desc=f"epoch {epoch} val", leave=False, dynamic_ncols=True)
             for batch_idx, sample in val_iter:
-                start_time = time.time()
                 lidar_input = []
                 rgb_input = []
 
@@ -1042,92 +1038,58 @@ def main(gpu, _config, common_seed, world_size):
 
                 save_images = (batch_idx == 0) and rank == 0 and (_config['wandb'] or _config['tensorboard'])
 
-                loss, epe, ece_u, ece_v, ece_dict, f1 = test(model, rgb_input, lidar_input,
-                                                             [target_flow1],
-                                                             [target_mask1],
-                                                             save_images, _config)
-                dist.reduce(loss, 0)
-                dist.reduce(epe, 0)
-                if f1 is not None:
-                    dist.reduce(f1, 0)
-                if _config['uncertainty']:
-                    dist.reduce(ece_u, 0)
-                    dist.reduce(ece_v, 0)
-                if rank == 0:
-                    loss = loss / world_size
-                    epe = epe / world_size
-                    if f1 is not None:
-                        f1 = f1 / world_size
-                    if _config['uncertainty']:
-                        ece_u = ece_u / world_size
-                        ece_v = ece_v / world_size
-                    local_loss += loss.item()
-
-                    if batch_idx % 50 == 0 and batch_idx != 0:
-                        logger.info('Iter %d test loss = %.3f , time = %.2f' %
-                                    (batch_idx, local_loss / 50,
-                                     (time.time() - start_time) / lidar_input.shape[0]))
-                        local_loss = 0.0
-                    total_test_loss += loss.item()
-                    total_test_epe += epe.item()
-                    if f1 is not None:
-                        total_test_f1 += f1.item()
-                    if _config['uncertainty']:
-                        total_test_ece_u += ece_u.item()
-                        total_test_ece_v += ece_v.item()
-                del loss, epe
+                val_stats += test(model, rgb_input, lidar_input, [target_flow1],
+                                  [target_mask1], save_images, _config)
                 del target_mask1
                 del target_flow1
                 del rgb_input, flow_img, flow_mask, rgb, lidar_input
                 del depth_img_no_occlusion
 
-            if rank == 0:
-                val_epe = total_test_epe / batch_idx
-                logger.info("------------------------------------")
-                logger.info('total test loss = %.3f' % (total_test_loss / batch_idx))
-                logger.info('total test epe = %.3f' % val_epe)
-                logger.info("------------------------------------")
-
+            dist.reduce(val_stats, 0)
+            if rank == 0 and val_stats[3] > 0:
+                val_loss, val_epe, val_f1 = (val_stats[:3] / val_stats[3]).tolist()
+                validation = {'Loss': val_loss, 'EPE': val_epe, 'F1': val_f1}
+                if _config['uncertainty']:
+                    val_nll = val_loss
+                    coverage = val_stats[4:].view(2, 41) / val_stats[3]
+                    probs = torch.linspace(0, 1, 41, dtype=coverage.dtype, device=device)
+                    ece_u, ece_v = (coverage - probs).abs().mean(dim=1).tolist()
+                    validation.update(NLL=val_nll, ECE_u=ece_u, ECE_v=ece_v)
+                logger.info('Validation: %s', ', '.join(
+                    f'{key}={value:.6f}' for key, value in validation.items()))
                 if _config['wandb']:
-                    wandb.log({'Val Loss': total_test_loss / batch_idx,
-                               'Val EPE': val_epe}, commit=False)
-                    if f1 is not None:
-                        wandb.log({'Val F1': total_test_f1 / batch_idx}, commit=False)
-                    if _config['uncertainty']:
-                        wandb.log({'ECE u': total_test_ece_u / batch_idx,
-                                   'ECE v': total_test_ece_v / batch_idx}, commit=False)
+                    wandb.log({f'Val {key}': value for key, value in validation.items()}, commit=False)
                 if TB_WRITER is not None:
-                    TB_WRITER.add_scalar('val/Loss', total_test_loss / batch_idx, epoch)
-                    TB_WRITER.add_scalar('val/EPE', val_epe, epoch)
-                    if f1 is not None:
-                        TB_WRITER.add_scalar('val/F1', total_test_f1 / batch_idx, epoch)
-                    if _config['uncertainty']:
-                        TB_WRITER.add_scalar('val/ECE_u', total_test_ece_u / batch_idx, epoch)
-                        TB_WRITER.add_scalar('val/ECE_v', total_test_ece_v / batch_idx, epoch)
+                    for key, value in validation.items():
+                        TB_WRITER.add_scalar(f'val/{key}', value, epoch)
+            elif rank == 0:
+                logger.warning('No valid flow targets in validation; skipping best-checkpoint selection')
         elif rank == 0:
             logger.info(f"Skipping validation at epoch {epoch}; val_every={_config['val_every']}")
 
         # Save training state.
+        val_metric = val_nll if _config['uncertainty'] else val_epe
+        improved = val_metric is not None and np.isfinite(val_metric) and val_metric < best_metric
         if rank == 0:
             if _config['wandb']:
                 wandb.save(_config['log_file_resolved'])
 
-            best_val_epe_after_epoch = BEST_VAL_EPE
-            if val_epe is not None:
-                best_val_epe_after_epoch = min(
-                    best_val_epe_after_epoch, float(val_epe))
+            if improved:
+                best_metric = val_metric
             payload = {
                 'config': _config,
                 'epoch': epoch,
                 'state_dict': model.module.state_dict(),
                 'optimizer': optimizer.state_dict(),
+                'scaler': scaler.state_dict(),
                 'scheduler': scheduler.state_dict() if scheduler is not None else None,
                 'train_loss': total_train_loss / train_num_batches,
-                'test_loss': (total_test_loss / batch_idx) if total_test_loss is not None else None,
+                'test_loss': val_loss,
                 'train_epe': total_train_epe / train_num_batches,
-                'test_epe': (total_test_epe / batch_idx) if total_test_epe is not None else None,
+                'test_epe': val_epe,
                 'val_epe': val_epe,
-                'best_val_epe': best_val_epe_after_epoch,
+                'val_nll': val_nll,
+                best_metric_key: best_metric if np.isfinite(best_metric) else None,
             }
 
             _atomic_save(payload, f'{_config["savemodel"]}/last_iter_checkpoint.tar')
@@ -1146,13 +1108,13 @@ def main(gpu, _config, common_seed, world_size):
                     os.remove(old)
                 except OSError:
                     pass
-        if val_epe is not None and val_epe < BEST_VAL_EPE and rank == 0:
-            BEST_VAL_EPE = val_epe
-            savefilename = f'{_config["savemodel"]}/checkpoint_{epoch}_{val_epe:.3f}.tar'
+        if rank == 0 and improved:
+            metric_prefix = 'nll_' if _config['uncertainty'] else ''
+            savefilename = f'{_config["savemodel"]}/checkpoint_{epoch}_{metric_prefix}{best_metric:.3f}.tar'
             _atomic_save(payload, savefilename)
             logger.info(f'Model saved as {savefilename}')
             if _config['wandb']:
-                wandb.run.summary["Best Val EPE"] = BEST_VAL_EPE
+                wandb.run.summary[f'Best Val {metric_name.upper()}'] = best_metric
                 _atomic_save(payload, './best_model_so_far.tar')
                 wandb.save('./best_model_so_far.tar')
             if old_save_filename is not None:
@@ -1266,6 +1228,7 @@ def _write_training_dry_run(_config):
         'emd_config_audit': _config.get('emd_config_audit'),
         'epochs': int(_config['epochs']),
         'batch_size': int(_config['batch_size']),
+        'uncertainty': bool(_config['uncertainty']),
         'training_img_shape': list(_config['img_shape']),
         'emd_source_image_shape': _config.get('emd_source_image_shape'),
         'emd_resize_shape': _config.get('emd_resize_shape'),
@@ -1416,8 +1379,12 @@ def real_main():
             and not _config['emd_val_scene_paths']):
         parser.error(
             '验证场景为空时必须显式使用 --val_every 0，或提供验证场景')
-    if _config['uncertainty']:
-        raise NotImplementedError("不确定性训练尚未经过验证")
+    if (_config['uncertainty'] or _config['resume']) and not _config['weights']:
+        parser.error('--uncertainty 和 --resume 需要 --weights')
+    if _config['unc_freeze']:
+        parser.error('不确定性微调使用共享更新分支，不支持 --unc_freeze')
+    if _config['uncertainty'] and _config['weight_nll'] != -1.0:
+        parser.error('不确定性微调使用纯 NLL；请保留 --weight_nll -1')
     if _config['no_scheduler']:
         _config['scheduler'] = False
     _config['normalize_images'] = not _config['not_normalize_images']
