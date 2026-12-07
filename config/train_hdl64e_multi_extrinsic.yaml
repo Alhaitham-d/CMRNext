@@ -4,7 +4,7 @@
 schema_version: cmrnext_scene_calibration_v1
 
 dataset:
-  root: /root/autodl-tmp/3DGS-Calib/data_output/hdl64e_multi
+  root: /root/autodl-tmp/3DGS-Calib/data_output/hdl64e_multi_t0_20cm_10d
   source_mode: calibnet_stored_residuals_v1
   training_semantics: nominal_to_true_residual_v1
   target_network: calibnet
@@ -69,9 +69,14 @@ augmentation:
   crop_top: [0, 0]
   crop_left: [0, 0]
 
-# Use stored delta = Ti @ inverse(T0): XYZ +/-0.4 m, Euler XYZ +/-20 deg.
+# Offline delta = Ti @ inverse(T0): XYZ +/-0.3 m, Euler XYZ +/-10 deg.
 dynamic_nominal_augmentation:
-  enabled: false
+  enabled: true
+  levels:
+    perturbed_t0:
+      translation_alpha_t: 0.15
+      translation_min_floor_m: 0.03
+      max_rotation_deg: 2
 
 evaluation:
   success_translation_m: 0.10

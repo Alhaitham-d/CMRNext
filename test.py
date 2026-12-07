@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import shlex
 import subprocess
@@ -11,6 +12,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Sequence
+
+import yaml
 
 from datasets.emd_extrinsic_calib import load_emd_training_config
 from uncertainty import validate_quantile
@@ -206,6 +209,7 @@ def build_kitti_sampled_perturbation_test_args(
         num_workers: int = 4,
         seed: int = 42,
         quantile: float = 1.0,
+        pad_hw: Optional[Sequence[int]] = None,
 ) -> list[str]:
     """Build arguments for the original CMRNext KITTI perturbation benchmark.
 
@@ -221,6 +225,7 @@ def build_kitti_sampled_perturbation_test_args(
         max_r: Rotation sampling limit in degrees.
         num_workers: Number of DataLoader worker processes.
         seed: Explicit seed for reproducible random sampling.
+        pad_hw: Bottom/right padding target in height-width order.
 
     Returns:
         list[str].
@@ -236,10 +241,14 @@ def build_kitti_sampled_perturbation_test_args(
         raise ValueError("At least one KITTI sequence is required")
     if start_stage not in {1, 2, 3}:
         raise ValueError(f"不支持的级联起始阶段：{start_stage}")
-    if max_t <= 0 or max_r <= 0:
+    if not all(math.isfinite(limit) and limit > 0 for limit in (max_t, max_r)):
         raise ValueError("KITTI 采样参数 max_t 和 max_r 必须为正数")
+    if pad_hw is not None and (
+            not isinstance(pad_hw, (list, tuple)) or len(pad_hw) != 2
+            or any(type(size) is not int or size <= 0 for size in pad_hw)):
+        raise ValueError("preprocessing.pad_hw 必须包含两个正整数 [height, width]")
 
-    return [
+    arguments = [
         "--dataset", "kitti",
         "--data_folder", str(data_root),
         "--kitti_test_sequences", *[str(sequence) for sequence in sequences],
@@ -255,6 +264,9 @@ def build_kitti_sampled_perturbation_test_args(
         "--errors_json", str(errors_json),
         *_quantile_args(quantile),
     ]
+    if pad_hw is not None:
+        arguments.extend(["--kitti_pad_hw", *map(str, pad_hw)])
+    return arguments
 
 
 def build_gt_flow_pnp_diagnostic_args(
@@ -629,6 +641,7 @@ def run_kitti_sampled_perturbation_test(
         dry_run: bool = False,
         overwrite: bool = False,
         quantile: float = 1.0,
+        pad_hw: Optional[Sequence[int]] = None,
 ) -> Optional[subprocess.CompletedProcess]:
     """Run KITTI evaluation with the original sampled perturbations.
 
@@ -648,6 +661,7 @@ def run_kitti_sampled_perturbation_test(
         gpu: CUDA device selection for the subprocess.
         dry_run: Print the resolved configuration or command without running the task.
         overwrite: Explicit permission to replace existing output artifacts.
+        pad_hw: Bottom/right padding target in height-width order.
 
     Returns:
         Optional[subprocess.CompletedProcess].
@@ -669,6 +683,7 @@ def run_kitti_sampled_perturbation_test(
         num_workers=num_workers,
         seed=seed,
         quantile=quantile,
+        pad_hw=pad_hw,
     )
     return _run_evaluator(
         arguments, log_file=log_file, gpu=gpu, dry_run=dry_run,
@@ -969,6 +984,45 @@ def _resolve_emd_test_scene_paths(
     return resolved_paths
 
 
+def _resolve_kitti_perturbed_options(args: argparse.Namespace) -> dict:
+    """Resolve sampled KITTI options, with explicit arguments overriding YAML."""
+    config_path = Path(args.emd_config)
+    if not config_path.is_absolute():
+        config_path = PROJECT_ROOT / config_path
+    with config_path.open(encoding="utf-8") as handle:
+        config = yaml.safe_load(handle)
+    if not isinstance(config, dict):
+        raise ValueError("KITTI 测试配置必须是 YAML 映射")
+
+    dataset, preprocessing, perturbation = {}, {}, {}
+    if config.get("schema_version") == "cmrnext_kitti_perturbation_v1":
+        dataset = config.get("dataset")
+        preprocessing = config.get("preprocessing")
+        perturbation = config.get("perturbation")
+        if not all(isinstance(section, dict)
+                   for section in (dataset, preprocessing, perturbation)):
+            raise ValueError("KITTI 测试 YAML 必须定义 dataset、preprocessing 和 perturbation")
+    elif config.get("schema_version") not in {
+            "cmrnext_scene_calibration_v1", "cmrnext_emd_training_v2"}:
+        raise ValueError("不支持的 KITTI 测试配置 schema_version")
+
+    sequences = args.sequences if args.sequences is not None else dataset.get("sequences")
+    if not isinstance(sequences, (list, tuple)) or not sequences or any(
+            not isinstance(sequence, str) or not sequence for sequence in sequences):
+        raise ValueError("请用 --sequences 或 dataset.sequences 指定 KITTI 序列，例如 ['00']")
+    target_cam = args.target_cam if args.target_cam is not None else dataset.get("target_cam")
+    if str(target_cam) not in {"2", "3"}:
+        raise ValueError("请用 --target-cam 或 dataset.target_cam 指定 KITTI 相机 2 或 3")
+
+    return {
+        "sequences": sequences,
+        "target_cam": str(target_cam),
+        "data_root": args.data_root or dataset.get("root", DEFAULT_KITTI_DATA_ROOT),
+        "max_t": args.max_t if args.max_t is not None else float(perturbation.get("max_t", 1.5)),
+        "max_r": args.max_r if args.max_r is not None else float(perturbation.get("max_r", 20.0)),
+        "pad_hw": preprocessing.get("pad_hw"),
+    }
+
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1022,6 +1076,15 @@ def build_parser() -> argparse.ArgumentParser:
     geometry_parser.add_argument("--seed", type=int, default=42)
     geometry_parser.add_argument("--dry-run", action="store_true")
 
+    epe_parser = subparsers.add_parser(
+        "epe-distribution", help="对比训练集和已有评估的初始投影 EPE 分布")
+    epe_parser.add_argument("--checkpoint", required=True)
+    epe_parser.add_argument(
+        "--evaluation", action="append", required=True, metavar="LABEL=ERRORS_JSON")
+    epe_parser.add_argument("--output-dir", required=True)
+    epe_parser.add_argument("--train-draws", type=int, default=1)
+    epe_parser.add_argument("--max-frames", type=int, help="仅用于回放诊断")
+
 
     kitti_parser = subparsers.add_parser(
         "kitti", help="使用固定左右相机标称外参评估 KITTI")
@@ -1037,16 +1100,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     perturbed_parser = subparsers.add_parser(
         "kitti-perturbed",
-        help="使用原始 CMRNext 采样扰动评估 KITTI")
+        help="仅对点云施加采样扰动并评估 KITTI")
     _add_common_arguments(perturbed_parser)
-    perturbed_parser.add_argument(
-        "--data-root",
-        default=DEFAULT_KITTI_DATA_ROOT)
-    perturbed_parser.add_argument("--sequences", nargs="+", required=True)
-    perturbed_parser.add_argument(
-        "--target-cam", choices=["2", "3"], required=True)
-    perturbed_parser.add_argument("--max-t", type=float, default=1.5)
-    perturbed_parser.add_argument("--max-r", type=float, default=20.0)
+    perturbed_parser.add_argument("--data-root")
+    perturbed_parser.add_argument("--sequences", nargs="+")
+    perturbed_parser.add_argument("--target-cam", choices=["2", "3"])
+    perturbed_parser.add_argument("--max-t", type=float)
+    perturbed_parser.add_argument("--max-r", type=float)
 
     gt_flow_parser = subparsers.add_parser(
         "gt-flow-pnp",
@@ -1073,6 +1133,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     """
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.test_mode == "epe-distribution":
+        from epe_distribution import run_epe_distribution
+
+        try:
+            run_epe_distribution(
+                args.checkpoint, args.evaluation, args.output_dir,
+                train_draws=args.train_draws, max_frames=args.max_frames)
+        except (ValueError, FileNotFoundError) as error:
+            parser.error(str(error))
+        return
     if args.test_mode in {"scene", "kitti", "kitti-perturbed"}:
         if args.reprojection and args.reprojection_output is None:
             parser.error("使用 --reprojection 时必须提供 --reprojection-output")
@@ -1147,14 +1217,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             **common,
         )
     elif args.test_mode == "kitti-perturbed":
-        run_kitti_sampled_perturbation_test(
-            sequences=args.sequences,
-            target_cam=args.target_cam,
-            data_root=args.data_root,
-            max_t=args.max_t,
-            max_r=args.max_r,
-            **common,
-        )
+        try:
+            options = _resolve_kitti_perturbed_options(args)
+            run_kitti_sampled_perturbation_test(**options, **common)
+        except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
+            parser.error(str(error))
     else:
         raise ValueError(f"不支持的测试模式：{args.test_mode}")
 

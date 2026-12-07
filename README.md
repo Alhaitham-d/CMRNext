@@ -154,11 +154,11 @@ Use the same model settings, training level, and preprocessing as the flow check
 
 ~~~bash
 python train_calibration.py \
-  --config config/train_mid360_multi_extrinsic.yaml --level perturbed_t0 \
-  --img_shape 576 768 --gpu 0 --gpu_count 1 --batch_size 4 --seed 42 \
-  --weights checkpoints/flow/last_iter_checkpoint.tar \
+  --config config/train_hdl64e_multi_extrinsic.yaml --level perturbed_t0 \
+  --img_shape 380 1280 --gpu -1 --gpu_count 2 --batch_size 4 --seed 42 \
+  --weights /root/autodl-tmp/checkpoints/hdl64e_multi_380x1280_2gpu_450ep_v2/last_iter_checkpoint.tar \
   --uncertainty --epochs 50 --val_every 0 \
-  --savemodel checkpoints --run_name flow_nll
+  --savemodel /root/autodl-tmp/checkpoints/uct  --run_name hdl64e_multi_380x1280_2gpu_450ep_v2_uct
 ~~~
 
 **Do not pass `--resume` for the MAE-to-NLL transition.** The new run preserves the flow weights, initializes only the two added output channels, and starts at epoch 0 with a new optimizer and scheduler. The entire network is trainable: leave `--unc_freeze` off and keep the default `--weight_nll -1` for pure NLL. Without `--uncertainty`, training still uses the existing MAE loss.
@@ -226,12 +226,12 @@ In `errors.json`, compare `aggregate` for translation and rotation errors, `n_fr
 
 ~~~bash
 python test.py scene \
-  --config config/train_mid360_multi_extrinsic.yaml \
+  --config config/train_hdl64e_multi_extrinsic.yaml \
   --level perturbed_t0 \
-  --weights checkpoints/stage1.tar checkpoints/stage2.tar \
+  --weights /root/autodl-tmp/checkpoints/hdl64e_multi_380x1280_2gpu_450ep_v2/last_iter_checkpoint.tar \
   --start-stage 1 --num-workers 4 --seed 42 --gpu 1 \
-  --errors-json evaluation_reports/mid360/ti_2stage_errors.json \
-  --log-file evaluation_reports/mid360/ti_2stage_evaluation.log \
+  --errors-json /root/autodl-tmp/checkpoints/hdl64e_multi_380x1280_2gpu_450ep_v2/errors.json \
+  --log-file /root/autodl-tmp/checkpoints/hdl64e_multi_380x1280_2gpu_450ep_v2/evaluation.log \
   --dry-run
 ~~~
 
@@ -254,6 +254,27 @@ python test.py kitti \
 ~~~
 
 Use `test.py kitti-perturbed` only to reproduce the original CMRNext perturbation benchmark. Paper-scale defaults are `--max-t 1.5`, `--max-r 20`, and `--seed 42`.
+
+### Compare initial projection EPE across datasets
+
+Run this after training and evaluating the checkpoint on one or more datasets. Each evaluation JSON should use the checkpoint as its first stage.
+
+~~~bash
+CUDA_VISIBLE_DEVICES=0 python test.py epe-distribution \
+  --checkpoint checkpoints/model \
+  --evaluation carpark=evaluation_reports/carpark/errors.json \
+  --evaluation kitti=evaluation_reports/kitti/errors.json \
+  --output-dir checkpoints/model/epe_distribution
+~~~
+
+Initial EPE is the magnitude of the ground-truth flow on each valid source pixel, equivalent to the EPE of a zero-flow prediction. The existing test EPE measures the residual after the model predicts flow. The comparison replays the geometry with the CUDA projection kernels and reads the final pose errors from the original evaluation. The training distribution uses the checkpoint's archived scenes and preprocessing, including the loss mask. For online perturbations or random cropping, the default is one seeded draw per frame. Increase `--train-draws` to estimate that distribution with more draws.
+
+- `initial_epe.png` shows a valid-pixel histogram and a frame-weighted ECDF. The histogram gives more weight to frames with more valid pixels.
+- `epe_vs_depth.png` plots per-frame mean initial EPE against median target-camera depth in bins of initial rotation.
+- `frames.csv` records initial geometry, valid pixel counts, and available calibration and predicted EPE results per frame.
+- `summary.json` includes distribution percentiles, the test fractions above the training tail, and pose errors and success rates grouped by initial EPE. A frame with zero valid pixels has no EPE value. It still counts toward the evaluation completion and success rates.
+
+For existing evaluation files with only aggregate predicted EPE, the report retains the aggregate and leaves the per-frame prediction column empty. Training and evaluation use their respective visibility and loss masks. When interpreting depth trends, also consider the initial translation, image coverage, and the number of valid correspondences.
 
 ## Adapting to another LiDAR
 

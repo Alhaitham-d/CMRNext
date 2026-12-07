@@ -9,7 +9,7 @@ import math
 import os
 import random
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from matplotlib import cm, rcParams
 from rich.console import Console
@@ -725,7 +725,8 @@ def prepare_input(cam_params, pc_rotated, real_shape, reflectance, _config, chan
     return depth_img_no_occlusion, uv, indexes, depth
 
 
-def downsample_and_pad(_config, rgb, depth_img_no_occlusion, img_shape, real_shape, flow_img, flow_mask):
+def downsample_and_pad(_config, rgb, depth_img_no_occlusion, img_shape, real_shape,
+                       flow_img, flow_mask, rgb_padding_color=None):
     """Downsample and pad.
 
     Args:
@@ -736,6 +737,7 @@ def downsample_and_pad(_config, rgb, depth_img_no_occlusion, img_shape, real_sha
         real_shape: Unpadded image dimensions in height-width order.
         flow_img: Flow image with horizontal and vertical components in pixels.
         flow_mask: Mask of valid sparse flow source pixels.
+        rgb_padding_color: Optional normalized RGB value of a black pixel.
     """
     shape_pad = [0, 0, 0, 0]
 
@@ -759,7 +761,12 @@ def downsample_and_pad(_config, rgb, depth_img_no_occlusion, img_shape, real_sha
         shape_pad[3] = (img_shape[0] - real_shape[0])  # // 2
         shape_pad[1] = (img_shape[1] - real_shape[1])  # // 2 + 1
 
+        if _config.get('kitti_pad_hw') is not None and min(shape_pad) < 0:
+            raise ValueError(f'KITTI pad_hw {tuple(img_shape)} cannot pad image {tuple(real_shape[:2])}')
         rgb = F.pad(rgb, shape_pad)
+        if rgb_padding_color is not None:
+            rgb[..., real_shape[0]:, :] = rgb_padding_color
+            rgb[..., :, real_shape[1]:] = rgb_padding_color
         depth_img_no_occlusion = F.pad(depth_img_no_occlusion, shape_pad)
         flow_img = F.pad(flow_img.permute(2, 0, 1), shape_pad).permute(1, 2, 0).contiguous()
         flow_mask = F.pad(flow_mask, shape_pad)
@@ -777,6 +784,24 @@ def downsample_and_pad(_config, rgb, depth_img_no_occlusion, img_shape, real_sha
         depth_img_no_occlusion = depth_img_no_occlusion * mask.unsqueeze(0)
 
     return rgb, depth_img_no_occlusion, flow_img, flow_mask
+
+
+def prepare_evaluation_flow(cam_params, pc_rotated, real_shape, reflectance,
+                            input_from_target, config):
+    """Build initial depth and dense tensors for sparse evaluation labels."""
+    depth_img, uv, indexes, depth = prepare_input(
+        cam_params, pc_rotated, real_shape, reflectance, config)
+    flow, points, valid = get_flow_zforward(
+        uv.float(), depth[indexes], input_from_target,
+        CameraModel().set_intrinsics(cam_params),
+        _projection_shape(config, real_shape), scale_flow=False,
+        reverse=False, get_valid_indexes=True)
+    uv = uv[valid].clone()
+    flow_img = flow.new_zeros((*real_shape[:2], 2))
+    flow_mask = torch.zeros(real_shape[:2], dtype=torch.int, device=flow.device)
+    flow_img[uv[:, 1], uv[:, 0]] = flow[valid]
+    flow_mask[uv[:, 1], uv[:, 0]] = 1
+    return depth_img, flow_img, flow_mask, uv, points[valid].clone()
 
 
 def _resolve_evaluation_image_shape(checkpoint, dataset):
@@ -2031,6 +2056,7 @@ def evaluate_calibration(_config, seed):
         torch.use_deterministic_algorithms(True)
 
     checkpoint = torch.load(_config['weights'][0], map_location='cpu')
+    initial_checkpoint_epoch = checkpoint.get('epoch')
     fixed_nominal_mode = (
         _config['dataset'] == 'kitti'
         and _config.get('kitti_nominal_cam') is not None)
@@ -2039,14 +2065,12 @@ def evaluate_calibration(_config, seed):
         and _config.get('kitti_sampled_perturbation', False))
     emd_checkpoint_mode = (
         _config['dataset'] == 'emd' or fixed_nominal_mode or sampled_kitti_mode)
-    emd_config = None
     emd_contract = None
     fixed_t0_online_config = None
     fixed_t0_online_mode = False
     if emd_checkpoint_mode:
-        emd_config = load_emd_training_config(_config['emd_config'])
-        emd_contract = emd_config.contract
         if _config['dataset'] == 'emd':
+            emd_contract = load_emd_training_config(_config['emd_config']).contract
             # New checkpoints define resize and crop; legacy weights keep source size.
             checkpoint_config = checkpoint.get("config", {})
             saved_resize_shape = checkpoint_config.get("emd_resize_shape")
@@ -2150,6 +2174,10 @@ def evaluate_calibration(_config, seed):
 
     mean_torch = torch.tensor([0.485, 0.456, 0.406]).to(device)
     std_torch = torch.tensor([0.229, 0.224, 0.225]).to(device)
+    kitti_pad_hw = _config.get('kitti_pad_hw')
+    rgb_padding_color = None
+    if kitti_pad_hw is not None and _config['normalize_images']:
+        rgb_padding_color = (-mean_torch / std_torch)[:, None, None]
 
     # Configure the selected dataset.
     val_directories = []
@@ -2162,7 +2190,7 @@ def evaluate_calibration(_config, seed):
             assert _config['cam'] in ['ring_front_center'], \
                 f"Camera {_config['cam']} not supported for the {_config['dataset']} dataset"
     elif _config['dataset'] == 'kitti':
-        img_shape = (384, 1280)  # Multiple of 64.
+        img_shape = tuple(kitti_pad_hw) if kitti_pad_hw is not None else (384, 1280)
         for subdir in _config['kitti_test_sequences']:
             val_directories.append(os.path.join(base_dir, subdir))
         if _config['cam'] is None:
@@ -2223,6 +2251,7 @@ def evaluate_calibration(_config, seed):
                 + f' samples={len(dataset_val)} '
                 + f'max_t={_config["max_t"]:.3f} m '
                 + f'max_r={_config["max_r"]:.3f} deg '
+                + f'input_hw={img_shape} '
                 + f'seed={seed} original_cmrnext_sampling=true'
             )
     elif _config['dataset'] == 'emd':
@@ -2510,6 +2539,9 @@ def evaluate_calibration(_config, seed):
                 else:
                     _resid_0 = extrinsic_error[0].detach().cpu()
                 frame_records[-1]['iter0']['T_residual'] = _resid_0.numpy().tolist()
+                if errors_json_path is not None:
+                    frame_records[-1]['iter0']['input_from_target'] = (
+                        RT1_inv.detach().cpu().tolist())
                 frame_records[-1]['iter0']['residual_components'] = (
                     _residual_components(_resid_0))
                 # The cascade starts at cam2vel = GT @ residual^-1.
@@ -2528,17 +2560,10 @@ def evaluate_calibration(_config, seed):
 
             # Project with the random initial extrinsic.
             cam_params = sample['calib'][idx].cuda()
-            depth_img_no_occlusion, uv, indexes, depth = prepare_input(cam_params, pc_rotated, real_shape,
-                                                                       reflectance, _config)
+            depth_img_no_occlusion, flow_img, flow_mask, uv, points_3D = (
+                prepare_evaluation_flow(cam_params, pc_rotated, real_shape,
+                                        reflectance, RT1_inv, _config))
             cam_model = CameraModel().set_intrinsics(cam_params)
-
-            flow, points_3D, new_indexes = get_flow_zforward(uv.float(), depth[indexes], RT1_inv, cam_model,
-                                                             _projection_shape(_config, real_shape),
-                                                             scale_flow=False, reverse=False,
-                                                             get_valid_indexes=True)
-
-            uv = uv[new_indexes].clone()
-            flow = flow[new_indexes].clone()
 
             rgb = sample['rgb'][idx].cuda()
 
@@ -2549,17 +2574,10 @@ def evaluate_calibration(_config, seed):
             rgb = rgb.permute(2, 0, 1)
             sample['rgb'][idx] = rgb
 
-            flow_img = torch.zeros((real_shape[0], real_shape[1], 2), device='cuda', dtype=torch.float)
-            flow_img[uv[:, 1], uv[:, 0]] = flow
-            # Mark pixels with projected points in the flow mask.
-            flow_mask = torch.zeros((real_shape[0], real_shape[1]), device='cuda', dtype=torch.int)
-            flow_mask[uv[:, 1], uv[:, 0]] = 1
-
             if _config['viz']:
                 viz_initial = overlay_imgs(rgb, depth_img_no_occlusion[-1].unsqueeze(0).unsqueeze(0), max_depth=0.5,
                                            close_thr=1000)
 
-            points_3D = points_3D[new_indexes].clone()
             network_real_shape = real_shape
             if _config['dataset'] == 'emd':
                 (rgb, depth_img_no_occlusion, flow_img, flow_mask, uv,
@@ -2569,9 +2587,11 @@ def evaluate_calibration(_config, seed):
                     filter_flow_endpoints=(
                         _config.get("emd_evaluation_crop") is not None))
                 network_real_shape = [img_shape[0], img_shape[1], real_shape[2]]
-            rgb, depth_img_no_occlusion, flow_img, flow_mask = downsample_and_pad(_config, rgb, depth_img_no_occlusion,
-                                                                                  img_shape, network_real_shape, flow_img,
-                                                                                  flow_mask)
+            rgb, depth_img_no_occlusion, flow_img, flow_mask = downsample_and_pad(
+                _config, rgb, depth_img_no_occlusion, img_shape, network_real_shape,
+                flow_img, flow_mask, rgb_padding_color=rgb_padding_color)
+            if errors_json_path is not None:
+                _frame_rec['initial_flow_valid_count'] = int(flow_mask.sum().item())
 
             rgb_input.append(rgb)
             lidar_input.append(depth_img_no_occlusion)
@@ -2603,7 +2623,11 @@ def evaluate_calibration(_config, seed):
             gt = flow_img.clone().permute(2, 0, 1)
             gt = torch.cat((gt, flow_mask.unsqueeze(0).float()))
             gt = gt.unsqueeze(0)
-            epe[iteration].append(EndPointError(up_flow, gt).item())
+            frame_epe = EndPointError(up_flow, gt).item()
+            epe[iteration].append(frame_epe)
+            if errors_json_path is not None:
+                _frame_rec.setdefault('predicted_flow_epe_px', {})[
+                    f'iter{iteration + 1}'] = frame_epe if math.isfinite(frame_epe) else None
 
             up_flow = up_flow[0].permute(1, 2, 0)
 
@@ -2793,9 +2817,9 @@ def evaluate_calibration(_config, seed):
                     filter_flow_endpoints=(
                         _config.get("emd_evaluation_crop") is not None))
                 network_real_shape = [img_shape[0], img_shape[1], real_shape[2]]
-            rgb, depth_img_no_occlusion, flow_img, flow_mask = downsample_and_pad(_config, rgb, depth_img_no_occlusion,
-                                                                                  img_shape, network_real_shape,
-                                                                                  flow_img, flow_mask)
+            rgb, depth_img_no_occlusion, flow_img, flow_mask = downsample_and_pad(
+                _config, rgb, depth_img_no_occlusion, img_shape, network_real_shape,
+                flow_img, flow_mask, rgb_padding_color=rgb_padding_color)
 
             rgb_input = rgb.unsqueeze(0)
             lidar_input = depth_img_no_occlusion.unsqueeze(0)
@@ -2861,7 +2885,7 @@ def evaluate_calibration(_config, seed):
     kitti_sampled_perturbation_report = None
     if _config['dataset'] == 'emd':
         emd_report = _build_emd_report(
-            frame_records, len(_config['weights']), emd_config.contract,
+            frame_records, len(_config['weights']), emd_contract,
             cascade_stages)
     elif fixed_nominal_mode:
         kitti_fixed_nominal_report = _build_kitti_stage_report(
@@ -3155,6 +3179,7 @@ def evaluate_calibration(_config, seed):
                 'residual_convention': 'delta_Ti = Ti @ inverse(T0)',
                 'random_perturbation_applied': True,
                 'target_cam': str(_config['cam']),
+                'applied_to': 'lidar_only',
                 'seed': int(seed),
                 'worker_seed_formula': 'seed + worker_id + 100',
                 'max_r_deg': float(_config['max_r']),
@@ -3194,7 +3219,7 @@ def evaluate_calibration(_config, seed):
                               if _config['dataset'] == 'emd' else None),
                 'evaluation_img_shape': (
                     [int(img_shape[0]), int(img_shape[1])]
-                    if _config['dataset'] == 'emd' else None),
+                    if _config['dataset'] in {'emd', 'kitti'} else None),
                 'emd_resize_shape': (
                     list(_config['emd_resize_shape'])
                     if _config['dataset'] == 'emd' else None),
@@ -3223,12 +3248,13 @@ def evaluate_calibration(_config, seed):
                 'seed': int(seed),
                 'diagnostic_max_frames': max_frames,
                 'n_frames_available': (
-                    len(dataset_val) if _config['dataset'] == 'emd' else None),
+                    len(dataset_val) if _config['dataset'] in {'emd', 'kitti'} else None),
                 'n_frames_total': len(frame_records),
                 'n_frames_complete': len(complete),
                 'n_frames_failed': len(frame_records) - len(complete),
                 'init_perturbation': init_perturbation,
                 'weights': _config['weights'],
+                'initial_checkpoint_epoch': initial_checkpoint_epoch,
                 'cascade_stages': cascade_stages,
                 'pnp_selection': {'quantile': quantile, 'stages': pnp_selection_summary},
                 'checkpoint_training_domains': checkpoint_training_domains,
@@ -3245,6 +3271,13 @@ def evaluate_calibration(_config, seed):
                 ],
                 'aggregate': aggregate,
                 'flow_epe': flow_epe_report,
+                'flow_projection': {
+                    'max_depth': float(_config['max_depth']),
+                    'downsample': bool(_config['downsample']),
+                    'occlusion_kernel': int(_config['occlusion_kernel']),
+                    'occlusion_threshold': float(_config['occlusion_threshold']),
+                    'emd_contract': asdict(emd_contract) if emd_contract else None,
+                },
                 'emd_evaluation': emd_report,
                 'kitti_fixed_nominal_evaluation': kitti_fixed_nominal_report,
                 'kitti_sampled_perturbation_evaluation': (
@@ -4548,6 +4581,8 @@ def main():
     parser.add_argument('--quantile', type=validate_quantile, default=1.0,
                         help='Fraction of lowest-uncertainty PnP matches to keep (1.0 disables filtering)')
     parser.add_argument('--downsample', type=str2bool, nargs='?', const=True, default=False)
+    parser.add_argument('--kitti_pad_hw', type=int, nargs=2, metavar=('HEIGHT', 'WIDTH'),
+                        help='Pad native KITTI pixels with black on the bottom and right')
     parser.add_argument('--viz', type=str2bool, nargs='?', const=True, default=False)
     parser.add_argument('--viz_dir', type=str, default=None,
                         help='--viz 时保存 PNG 的目录, 默认 <最后一个 ckpt 同目录>/viz')
@@ -4707,6 +4742,10 @@ def main():
         if _config['max_t'] <= 0 or _config['max_r'] <= 0:
             parser.error(
                 '--kitti_sampled_perturbation 要求 max_t/max_r 为正数')
+    kitti_pad_hw = _config['kitti_pad_hw']
+    if kitti_pad_hw is not None and (
+            _config['dataset'] != 'kitti' or _config['downsample'] or min(kitti_pad_hw) <= 0):
+        parser.error('--kitti_pad_hw 要求使用原始 KITTI 图像及两个正整数尺寸')
     evaluate_calibration(_config, _config['seed'])
 
 

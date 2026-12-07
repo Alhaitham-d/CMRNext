@@ -1,0 +1,17 @@
+schema_version: cmrnext_kitti_perturbation_v1
+
+dataset:
+  root: /root/autodl-tmp/kitti_odometry/sequences
+  sequences: ['00']
+  target_cam: '2'
+
+preprocessing:
+  # Keep the native KITTI pixels and pad the bottom and right with black.
+  pad_hw: [380, 1280]
+
+perturbation:
+  # Per-axis limits for the sampled LiDAR pose in meters and degrees.
+  max_t: 0.4
+  max_r: 10.0
+
+
