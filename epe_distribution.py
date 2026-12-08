@@ -1,4 +1,4 @@
-"""Compare the initial calibration flow labels exposed by training and evaluation."""
+"""Compare initial calibration flow labels and recorded prediction errors."""
 
 from __future__ import annotations
 
@@ -402,6 +402,16 @@ def _calibration_summary(rows):
     }
 
 
+def _paired_epe(rows):
+    pairs = [
+        (row["initial_epe_mean_px"], row["predicted_epe_stage1_px"])
+        for row in rows
+        if row["initial_epe_mean_px"] is not None
+        and row["predicted_epe_stage1_px"] is not None
+    ]
+    return np.asarray(pairs, dtype=np.float64).reshape(-1, 2).T
+
+
 def _collect_group(label, source, count, frames, reference):
     rows, points = [], []
     for row, values in tqdm(frames, total=count, desc=label, mininterval=5):
@@ -422,10 +432,17 @@ def _collect_group(label, source, count, frames, reference):
         "frame_mean_epe_px": _numeric_summary(frame_epe),
         "point_histogram_counts": bins.tolist(),
     }
+    if label != "train":
+        initial, predicted = _paired_epe(rows)
+        summary["paired_stage1_epe_px"] = {
+            "initial": _numeric_summary(initial.copy()),
+            "predicted": _numeric_summary(predicted.copy()),
+            "fraction_improved": float(np.mean(predicted < initial)) if len(initial) else None,
+        }
+        summary["calibration"] = _calibration_summary(rows)
     if reference is not None:
         summary["point_tail_fraction"] = _tail_fractions(point_epe, reference["point_epe_px"])
         summary["frame_tail_fraction"] = _tail_fractions(frame_epe, reference["frame_mean_epe_px"])
-        summary["calibration"] = _calibration_summary(rows)
         edges = sorted({reference["frame_mean_epe_px"][key] for key in ("p50", "p95", "p99", "max")
                         if reference["frame_mean_epe_px"][key] is not None})
         valid = [row for row in rows if row["valid_pixels"]]
@@ -437,6 +454,50 @@ def _collect_group(label, source, count, frames, reference):
             for low, high in zip([None, *edges], [*edges, None])
         ]
     return summary, rows
+
+
+def _write_evaluation_epe_plot(directory, groups, rows):
+    from matplotlib import pyplot as plt
+
+    paired = {}
+    for label, group in groups.items():
+        if "paired_stage1_epe_px" in group:
+            values = _paired_epe(row for row in rows if row["group"] == label)
+            if values.size:
+                paired[label] = values
+    if not paired:
+        return
+
+    bin_width = 5
+    upper = max(values.max() for values in paired.values())
+    edges = np.arange(0, (math.ceil(upper / bin_width) + 2) * bin_width, bin_width)
+    figure, axes = plt.subplots(2, 2, figsize=(12, 7), sharex=True, sharey="row")
+    for column, stage in enumerate(("Before inference", "After inference")):
+        histogram, ecdf = axes[:, column]
+        histogram.set(title=f"{stage} · EPE histogram",
+                      xlabel="Mean EPE per frame (px)",
+                      ylabel=f"Frames per {bin_width} px bin (%)")
+        ecdf.set(title=f"{stage} · Cumulative EPE distribution",
+                 xlabel="Mean EPE per frame (px)",
+                 ylabel="Cumulative fraction of frames")
+        for label, (initial, predicted) in paired.items():
+            values = (initial, predicted)[column]
+            counts, _ = np.histogram(values, edges)
+            legend_label = f"{label} (n={len(values):,})"
+            histogram.stairs(100 * counts / len(values), edges, label=legend_label)
+            ecdf.step([0, *np.sort(values), edges[-1]],
+                      np.r_[np.arange(len(values) + 1) / len(values), 1],
+                      where="post", label=legend_label)
+        histogram.legend(loc="upper right")
+        ecdf.legend(loc="lower right")
+    figure.suptitle("Zero-flow baseline and first-stage predicted flow")
+    for axis in axes.flat:
+        axis.tick_params(labelbottom=True, labelleft=True)
+        axis.grid(alpha=.2)
+    axes[1, 0].set_xlim(0, edges[-1])
+    figure.tight_layout()
+    figure.savefig(directory / "evaluation_epe.png", dpi=160, bbox_inches="tight")
+    plt.close(figure)
 
 
 def _write_plots(directory, groups, rows):
@@ -453,8 +514,12 @@ def _write_plots(directory, groups, rows):
         if values:
             ecdf.step([0, *values], np.arange(len(values) + 1) / len(values),
                       where="post", label=label)
-    histogram.set(xlabel="Initial EPE per valid pixel (px)", ylabel="Valid pixels per bin (%)")
-    ecdf.set(xlabel="Mean initial EPE per frame (px)", ylabel="Cumulative fraction of frames")
+    histogram.set(title="Initial EPE histogram",
+                  xlabel="Initial EPE per valid pixel (px)",
+                  ylabel=f"Valid pixels per {HISTOGRAM_WIDTH_PX} px bin (%)")
+    ecdf.set(title="Cumulative initial EPE distribution",
+             xlabel="Mean initial EPE per frame (px)",
+             ylabel="Cumulative fraction of frames")
     for axis in (histogram, ecdf):
         axis.legend()
         axis.grid(alpha=.2)
@@ -465,7 +530,9 @@ def _write_plots(directory, groups, rows):
     figure, axes = plt.subplots(2, 3, figsize=(15, 8), sharex=True, sharey=True)
     for axis, (low, high) in zip(axes.flat, zip(ROTATION_BINS_DEG, ROTATION_BINS_DEG[1:])):
         rotation_range = f"{low:g}–{high:g}°" if math.isfinite(high) else f"≥{low:g}°"
-        axis.set_title(f"Initial rotation {rotation_range}")
+        axis.set(title=f"Initial EPE vs. depth · Rotation {rotation_range}",
+                 xlabel="Median GT camera depth per frame (m)",
+                 ylabel="Median of frame-mean initial EPE (px)")
         for label in groups:
             grouped = [row for row in rows if row["group"] == label
                        and row["median_gt_depth_m"] is not None
@@ -476,6 +543,7 @@ def _write_plots(directory, groups, rows):
                           if near <= row["median_gt_depth_m"] < far]
                 points.append(float(np.median(values)) if values else np.nan)
             axis.plot(range(len(points)), points, marker="o", label=label)
+        axis.tick_params(labelbottom=True, labelleft=True)
         axis.grid(alpha=.2)
     axes[0, 0].legend(fontsize=8)
     labels = [
@@ -483,8 +551,6 @@ def _write_plots(directory, groups, rows):
         for low, high in zip(DEPTH_BINS_M, DEPTH_BINS_M[1:])
     ]
     axes[-1, 0].set_xticks(range(len(labels)), labels)
-    figure.supxlabel("Median ground-truth camera depth per frame (m)")
-    figure.supylabel("Median of per-frame mean initial EPE (px)")
     figure.tight_layout()
     figure.savefig(directory / "epe_vs_depth.png", dpi=160, bbox_inches="tight", pad_inches=.15)
     plt.close(figure)
@@ -492,9 +558,11 @@ def _write_plots(directory, groups, rows):
 
 @torch.no_grad()
 def run_epe_distribution(checkpoint_path, evaluations, output_dir, train_draws=1,
-                         max_frames=None):
+                         max_frames=None, skip_training=False):
     if train_draws < 1 or (max_frames is not None and max_frames < 1):
         raise ValueError("--train-draws and --max-frames must be positive")
+    if skip_training and train_draws != 1:
+        raise ValueError("--train-draws requires training replay")
     inputs = {}
     for entry in evaluations:
         label, separator, path = entry.partition("=")
@@ -514,12 +582,14 @@ def run_epe_distribution(checkpoint_path, evaluations, output_dir, train_draws=1
     if not torch.cuda.is_available():
         raise RuntimeError("EPE replay requires the CUDA projection and visibility kernels")
     device = torch.device("cuda")
-    train = _training_frames(config, contract, int(config.get("seed", 42)),
-                             train_draws, max_frames, device)
+    datasets = {}
+    if not skip_training:
+        datasets["train"] = _training_frames(
+            config, contract, int(config.get("seed", 42)), train_draws, max_frames, device)
     tests = {label: _evaluation_frames(path, checkpoint, epoch, config, contract, max_frames, device)
              for label, path in inputs.items()}
     groups, rows = {}, []
-    for label, arguments in {"train": train, **tests}.items():
+    for label, arguments in {**datasets, **tests}.items():
         group, group_rows = _collect_group(label, *arguments, groups.get("train"))
         groups[label] = group
         rows.extend(group_rows)
@@ -532,6 +602,7 @@ def run_epe_distribution(checkpoint_path, evaluations, output_dir, train_draws=1
         writer.writeheader()
         writer.writerows(rows)
     _write_plots(directory, groups, rows)
+    _write_evaluation_epe_plot(directory, groups, rows)
     (directory / "summary.json").write_text(json.dumps({
         "checkpoint": str(checkpoint), "epoch": epoch, "diagnostic_max_frames": max_frames,
         "units": "pixels in each dataset's projection grid",

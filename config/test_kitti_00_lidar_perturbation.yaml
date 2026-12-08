@@ -11,7 +11,7 @@ preprocessing:
 
 perturbation:
   # Per-axis limits for the sampled LiDAR pose in meters and degrees.
-  max_t: 0.4
+  max_t: 0.2
   max_r: 10.0
 
 

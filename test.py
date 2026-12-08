@@ -1077,12 +1077,13 @@ def build_parser() -> argparse.ArgumentParser:
     geometry_parser.add_argument("--dry-run", action="store_true")
 
     epe_parser = subparsers.add_parser(
-        "epe-distribution", help="对比训练集和已有评估的初始投影 EPE 分布")
+        "epe-distribution", help="对比初始投影和已有评估的预测光流 EPE 分布")
     epe_parser.add_argument("--checkpoint", required=True)
     epe_parser.add_argument(
         "--evaluation", action="append", required=True, metavar="LABEL=ERRORS_JSON")
     epe_parser.add_argument("--output-dir", required=True)
     epe_parser.add_argument("--train-draws", type=int, default=1)
+    epe_parser.add_argument("--skip-training", action="store_true", help="仅回放评估数据")
     epe_parser.add_argument("--max-frames", type=int, help="仅用于回放诊断")
 
 
@@ -1139,7 +1140,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         try:
             run_epe_distribution(
                 args.checkpoint, args.evaluation, args.output_dir,
-                train_draws=args.train_draws, max_frames=args.max_frames)
+                train_draws=args.train_draws, max_frames=args.max_frames,
+                skip_training=args.skip_training)
         except (ValueError, FileNotFoundError) as error:
             parser.error(str(error))
         return

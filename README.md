@@ -116,10 +116,11 @@ For the generated HDL64E data, run:
 
 ~~~bash
 python train_calibration.py \
-  --config config/train_hdl64e_multi_extrinsic.yaml --level perturbed_t0 \
+  --config config/train_hdl64e_multi_extrinsic_online.yaml --level perturbed_t0 \
   --img_shape 380 1280 --max_depth 150 --val_every 0 \
-  --gpu 0 --gpu_count 1 --batch_size 4 --num_worker 4 \
-  --run_name hdl64e_multi_380x1280 --dry-run
+  --gpu -1 --gpu_count 2 --batch_size 4 --num_worker 8 \
+  --epochs 300  --seed 42  \
+  --run_name hdl64e_stage2_10cm_2d --dry-run
 ~~~
 
 `preprocessing.pad_hw: [380, 1280]` pads the resized image on the bottom and right with black pixels. It preserves intrinsics and pixel coordinates; depth and flow supervision exclude the padded border. Padding cannot shrink an image. Without `--img_shape`, training uses `pad_hw` when configured, otherwise the existing 320×960 default. Cropping follows padding. The network temporarily pads to a multiple of eight internally and crops predictions back to the requested dimensions, allowing 380×1280 training and evaluation.
@@ -228,10 +229,10 @@ In `errors.json`, compare `aggregate` for translation and rotation errors, `n_fr
 python test.py scene \
   --config config/train_hdl64e_multi_extrinsic.yaml \
   --level perturbed_t0 \
-  --weights /root/autodl-tmp/checkpoints/hdl64e_multi_380x1280_2gpu_450ep_v2/last_iter_checkpoint.tar \
+  --weights /root/autodl-tmp/checkpoints/hdl64e_20cm_10d/last_iter_checkpoint.tar \
   --start-stage 1 --num-workers 4 --seed 42 --gpu 1 \
-  --errors-json /root/autodl-tmp/checkpoints/hdl64e_multi_380x1280_2gpu_450ep_v2/errors.json \
-  --log-file /root/autodl-tmp/checkpoints/hdl64e_multi_380x1280_2gpu_450ep_v2/evaluation.log \
+  --errors-json /root/autodl-tmp/checkpoints/hdl64e_20cm_10d/errors.json \
+  --log-file /root/autodl-tmp/checkpoints/hdl64e_20cm_10d/evaluation.log \
   --dry-run
 ~~~
 
@@ -253,9 +254,21 @@ python test.py kitti \
   --dry-run
 ~~~
 
-Use `test.py kitti-perturbed` only to reproduce the original CMRNext perturbation benchmark. Paper-scale defaults are `--max-t 1.5`, `--max-r 20`, and `--seed 42`.
+### KITTI LiDAR-only perturbation
 
-### Compare initial projection EPE across datasets
+Run `test.py kitti-perturbed` with the KITTI test YAML to use its sequence, camera, padding, and per-axis perturbation limits. The `--level` flag belongs to scene evaluation.
+
+~~~bash
+run_dir=/root/autodl-tmp/checkpoints/hdl64e_20cm_10d
+python test.py kitti-perturbed \
+  --config config/test_kitti_00_lidar_perturbation.yaml \
+  --weights "$run_dir/last_iter_checkpoint.tar" \
+  --start-stage 1 --num-workers 4 --seed 42 --gpu 1 \
+  --errors-json "$run_dir/kitti_errors.json" \
+  --log-file "$run_dir/kitti_evaluation.log"
+~~~
+
+### Compare initial and predicted flow EPE across datasets
 
 Run this after training and evaluating the checkpoint on one or more datasets. Each evaluation JSON should use the checkpoint as its first stage.
 
@@ -267,14 +280,27 @@ CUDA_VISIBLE_DEVICES=0 python test.py epe-distribution \
   --output-dir checkpoints/model/epe_distribution
 ~~~
 
+To reproduce the EPE plots for the EMD carpark and KITTI 00 evaluations of `hdl64e_20cm_10d`, run this from the project root. The command reads the two saved evaluation JSON files and uses `--skip-training` to replay only the evaluation geometry.
+
+~~~bash
+run_dir=/root/autodl-tmp/checkpoints/hdl64e_20cm_10d
+CUDA_VISIBLE_DEVICES=0 python test.py epe-distribution \
+  --checkpoint "$run_dir" \
+  --evaluation "EMD carpark=$run_dir/errors.json" \
+  --evaluation "KITTI 00=$run_dir/kitti_errors.json" \
+  --skip-training \
+  --output-dir "$run_dir/evaluation_epe"
+~~~
+
 Initial EPE is the magnitude of the ground-truth flow on each valid source pixel, equivalent to the EPE of a zero-flow prediction. The existing test EPE measures the residual after the model predicts flow. The comparison replays the geometry with the CUDA projection kernels and reads the final pose errors from the original evaluation. The training distribution uses the checkpoint's archived scenes and preprocessing, including the loss mask. For online perturbations or random cropping, the default is one seeded draw per frame. Increase `--train-draws` to estimate that distribution with more draws.
 
 - `initial_epe.png` shows a valid-pixel histogram and a frame-weighted ECDF. The histogram gives more weight to frames with more valid pixels.
+- `evaluation_epe.png` compares the zero-flow baseline and first-stage prediction using histograms and ECDFs of per-frame mean EPE. Each evaluation contributes the same paired frames to both plots.
 - `epe_vs_depth.png` plots per-frame mean initial EPE against median target-camera depth in bins of initial rotation.
 - `frames.csv` records initial geometry, valid pixel counts, and available calibration and predicted EPE results per frame.
-- `summary.json` includes distribution percentiles, the test fractions above the training tail, and pose errors and success rates grouped by initial EPE. A frame with zero valid pixels has no EPE value. It still counts toward the evaluation completion and success rates.
+- `summary.json` includes distribution percentiles and the fraction of paired frames with lower EPE after prediction. When training replay is enabled, it also shows the test fractions above the training tail and groups pose errors and success rates by initial EPE. A frame with zero valid pixels has no EPE value. It still counts toward the evaluation completion and success rates.
 
-For existing evaluation files with only aggregate predicted EPE, the report retains the aggregate and leaves the per-frame prediction column empty. Training and evaluation use their respective visibility and loss masks. When interpreting depth trends, also consider the initial translation, image coverage, and the number of valid correspondences.
+Existing evaluation files with only aggregate predicted EPE contribute initial EPE and retain the archived aggregate. Training and evaluation use their respective visibility and loss masks. When interpreting depth trends, also consider the initial translation, image coverage, and the number of valid correspondences.
 
 ## Adapting to another LiDAR
 

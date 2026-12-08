@@ -63,3 +63,22 @@ def test_point_and_frame_tails_use_their_own_denominators():
     assert test["calibration"]["incomplete"] == 2
     assert test["calibration"]["success_rate"] == pytest.approx(1 / 3)
     assert test["calibration_by_initial_epe"][-1]["success_rate"] == 0.
+
+
+def test_evaluation_epe_pairs_only_frames_with_both_measurements():
+    frames = []
+    for initial, predicted in ((10., 25.), (20., 15.), (30., None), (None, None)):
+        values = np.asarray([] if initial is None else [initial], dtype=np.float32)
+        frames.append(({
+            "initial_epe_mean_px": initial, "predicted_epe_stage1_px": predicted,
+            "median_gt_depth_m": None, "label_pixels": len(values), "valid_pixels": len(values),
+            "calibration_complete": False, "success": False,
+        }, values))
+
+    evaluation, _ = _collect_group("test", {}, len(frames), frames, None)
+    paired = evaluation["paired_stage1_epe_px"]
+    assert evaluation["frame_mean_epe_px"]["count"] == 3
+    assert paired["initial"]["count"] == paired["predicted"]["count"] == 2
+    assert paired["initial"]["mean"] == 15.
+    assert paired["predicted"]["mean"] == 20.
+    assert paired["fraction_improved"] == .5
